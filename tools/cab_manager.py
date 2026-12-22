@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""cab-manager -- one command for the Open MPC catalog on the host.
+r"""cab-manager -- one command for the Open MPC catalog on the host.
 
 Browse the Open MPC catalog and install its aarch64 plug-ins into ~/.clap
 as clap-arm64-bridge front-ends, yabridgectl-style:
@@ -18,13 +18,16 @@ The installed host plug-in's CLAP id carries the plug-in's real VST2 uid
 plug-in's identity and projects transfer.
 
 Paths (overridable with --root for testing):
-    ~/.clap/                                   the DAW's CLAP folder
-    ~/.local/share/clap-arm64-bridge/          runtime, plug-in folders, registry
-    ~/.cache/clap-arm64-bridge/                catalog + zip cache
+    Linux:   ~/.clap/                                 the DAW's CLAP folder
+             ~/.local/share/clap-arm64-bridge/       runtime, plug-in folders, registry
+             ~/.cache/clap-arm64-bridge/             catalog + zip cache
+             ~/.cab-manager.lock                     per-root lock
+    Windows: %LOCALAPPDATA%\Programs\Common\CLAP\     the DAW's CLAP folder (.clap + .conf)
+             %LOCALAPPDATA%\ClapARMBridge\           runtime\, plugins\<id>\, installed.json,
+                                                     .cab-manager.lock, cache\
 """
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -37,7 +40,7 @@ import urllib.request
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 CATALOG_URL = "https://open-mpc.github.io/catalog.json"
 CACHE_TTL = 6 * 3600
@@ -54,22 +57,87 @@ def info(msg):
 
 # ---------------------------------------------------------------- paths
 
+def platform_layout(platform, root=None, env=None):
+    """Compute cab-manager's per-user directory layout for `platform` (an
+    os.name-style name: "posix" or "nt").
+
+    Returns a dict of *pure* paths (PurePosixPath / PureWindowsPath) so the
+    layout of a foreign platform renders with that platform's own separators
+    even when computed on this host (used to test the "nt" branch on Linux);
+    Paths() converts them to concrete host paths for actual I/O. `root`
+    (--root) relocates the posix layout under a test root on every platform.
+    `env` defaults to os.environ.
+
+    posix:  ~/.clap, ~/.local/share/clap-arm64-bridge (runtime files, plugins/,
+            installed.json), ~/.cache/clap-arm64-bridge, ~/.cab-manager.lock
+    nt:     %LOCALAPPDATA%\\Programs\\Common\\CLAP (the .clap wrappers + .conf
+            sidecars), and everything else under %LOCALAPPDATA%\\ClapARMBridge:
+            runtime\\, plugins\\<id>\\, installed.json, .cab-manager.lock, cache\\
+            (LOCALAPPDATA falls back to ~/AppData/Local when unset).
+    """
+    env = os.environ if env is None else env
+    if root:
+        home = Path(root).resolve()
+        data = home / ".local" / "share" / "clap-arm64-bridge"
+        # On nt the front-end shares pathDir(runtime) + "\\plugins" with
+        # the guest, so runtime and plugins must be siblings under --root
+        # too (the plain layout keeps runtime_dir == data_dir on posix).
+        runtime_dir = data / "runtime" if platform == "nt" else data
+        return {
+            "clap_dir": home / ".clap",
+            "data_dir": data,
+            "runtime_dir": runtime_dir,
+            "plugins_dir": data / "plugins",
+            "registry_file": data / "installed.json",
+            "cache_dir": home / ".cache" / "clap-arm64-bridge",
+            "lock_file": home / ".cab-manager.lock",
+        }
+    if platform == "nt":
+        home = PureWindowsPath(env.get("USERPROFILE") or str(Path.home()))
+        local = env.get("LOCALAPPDATA")
+        base = PureWindowsPath(local) if local else home / "AppData" / "Local"
+        data = base / "ClapARMBridge"
+        return {
+            "clap_dir": base / "Programs" / "Common" / "CLAP",
+            "data_dir": data,
+            "runtime_dir": data / "runtime",
+            "plugins_dir": data / "plugins",
+            "registry_file": data / "installed.json",
+            "cache_dir": data / "cache",
+            "lock_file": data / ".cab-manager.lock",
+        }
+    home = PurePosixPath(str(Path.home()))
+    xdg_data = env.get("XDG_DATA_HOME")
+    data = (PurePosixPath(xdg_data) if xdg_data
+            else home / ".local" / "share") / "clap-arm64-bridge"
+    xdg_cache = env.get("XDG_CACHE_HOME")
+    cache = (PurePosixPath(xdg_cache) if xdg_cache
+             else home / ".cache") / "clap-arm64-bridge"
+    return {
+        "clap_dir": home / ".clap",
+        "data_dir": data,
+        "runtime_dir": data,
+        "plugins_dir": data / "plugins",
+        "registry_file": data / "installed.json",
+        "cache_dir": cache,
+        "lock_file": home / ".cab-manager.lock",
+    }
+
+
 class Paths:
     def __init__(self, root=None):
-        if root:
-            home = Path(root).resolve()
-            self.clap_dir = home / ".clap"
-            self.data_dir = home / ".local" / "share" / "clap-arm64-bridge"
-            self.cache_dir = home / ".cache" / "clap-arm64-bridge"
-        else:
-            home = Path.home()
-            self.clap_dir = home / ".clap"
-            xdg_data = os.environ.get("XDG_DATA_HOME")
-            self.data_dir = (Path(xdg_data) if xdg_data else home / ".local" / "share") / "clap-arm64-bridge"
-            xdg_cache = os.environ.get("XDG_CACHE_HOME")
-            self.cache_dir = (Path(xdg_cache) if xdg_cache else home / ".cache") / "clap-arm64-bridge"
-        self.registry_file = self.data_dir / "installed.json"
-        self.lock_file = home / ".cab-manager.lock"
+        self.platform = "nt" if os.name == "nt" else "posix"
+        self.is_windows = self.platform == "nt"
+        layout = platform_layout(self.platform, root)
+        # Concrete host paths for I/O (platform_layout returns pure paths so
+        # foreign layouts render with their own separators).
+        self.clap_dir = Path(layout["clap_dir"])
+        self.data_dir = Path(layout["data_dir"])
+        self.runtime_dir = Path(layout["runtime_dir"])
+        self.plugins_dir = Path(layout["plugins_dir"])
+        self.registry_file = Path(layout["registry_file"])
+        self.cache_dir = Path(layout["cache_dir"])
+        self.lock_file = Path(layout["lock_file"])
 
     def load_registry(self):
         if self.registry_file.exists():
@@ -77,7 +145,7 @@ class Paths:
         return {"plugins": {}}
 
     def save_registry(self, reg):
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.registry_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.registry_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(reg, indent=2) + "\n")
         os.replace(tmp, self.registry_file)
@@ -95,19 +163,46 @@ def remove_path(p):
         p.unlink()
 
 
+def rename_with_retry(src, dest):
+    """Rename src to dest, retrying briefly when the error looks like a
+    locked file: on Windows a DAW keeps a loaded .clap memory-mapped and
+    renaming a mapped file fails with PermissionError (or a sharing
+    violation) until the host releases it. Retries for up to ~2 s, then
+    fails with an actionable message. Nothing is ever deleted: a mapped
+    file is left exactly where it is. POSIX renames mapped files freely,
+    so the retry is Windows-only; elsewhere the error is raised as-is."""
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            src.rename(dest)
+            return
+        except OSError as e:
+            retryable = os.name == "nt" and (
+                isinstance(e, PermissionError)
+                or getattr(e, "winerror", None) in (5, 32, 33))
+            if not retryable:
+                raise
+            if time.monotonic() >= deadline:
+                fail(f"cannot replace {dest} ({e}); if a DAW has this plug-in "
+                     "loaded, close the DAW and re-run the command")
+            time.sleep(0.1)
+
+
 def swap_staged(staged, dest, backup):
     """Rename staged into dest, moving any previous dest to backup first.
     Returns (dest, backup_or_None); the backup is None when dest did not
-    exist. On failure the previous dest is put back."""
+    exist. On failure the previous dest is put back. Both renames go
+    through rename_with_retry so a DAW holding a mapped .clap on Windows
+    does not break the swap."""
     existed = lexists(dest)
     if existed:
         if lexists(backup):
             remove_path(backup)
-        dest.rename(backup)
+        rename_with_retry(dest, backup)
     try:
-        staged.rename(dest)
-    except OSError:
-        if existed and not lexists(dest):
+        rename_with_retry(staged, dest)
+    except BaseException:
+        if existed and not lexists(dest) and lexists(backup):
             backup.rename(dest)
         raise
     return (dest, backup if existed else None)
@@ -135,14 +230,46 @@ def root_lock(paths):
     registry read-modify-write and the filesystem changes must not race a
     concurrent cab-manager process (lost updates). Read-only commands
     (list, search, available, info, path) do not take it. Never nest:
-    flock is not re-entrant across separate open file descriptions."""
+    the lock is not re-entrant across separate open file descriptions.
+    Unix uses fcntl.flock; Windows uses msvcrt.locking on byte 0 of the
+    lock file (msvcrt/fcntl are imported only inside their own branch --
+    neither module exists on the other platform)."""
     paths.lock_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(paths.lock_file, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+    if os.name == "nt":
+        import msvcrt
+        # O_CREAT without O_TRUNC: opens the existing lock file or creates
+        # it, never truncating a file another process may hold locked.
+        fd = os.open(str(paths.lock_file), os.O_RDWR | os.O_CREAT, 0o666)
+        with os.fdopen(fd, "r+b") as f:
+            while True:
+                f.seek(0)  # locking is relative to the current position
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    # LK_LOCK gives up after ~10 s; keep waiting so the
+                    # semantics match flock (block until acquired).
+                    time.sleep(0.5)
+            # Locking past EOF is permitted; create byte 0 only now that
+            # the lock is held -- reading a byte another process has
+            # locked fails before the lock is acquired.
+            f.seek(0)
+            if f.read(1) == b"":
+                f.write(b"\0")
+                f.flush()
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        with open(paths.lock_file, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------- catalog
@@ -339,10 +466,24 @@ def find_so(extract_dir, manifest):
 
 # ---------------------------------------------------------------- runtime
 
-def default_runtime_src():
+def default_runtime_src(platform=None):
+    """Locate the runtime source dir. `platform` is the Paths platform
+    ("nt"/"posix"); defaults to the host's os.name."""
+    if platform is None:
+        platform = "nt" if os.name == "nt" else "posix"
     env = os.environ.get("CAB_RUNTIME_SRC")
     if env:
         return Path(env)
+    if platform == "nt":
+        # Windows runtime: a 'runtime' folder next to the cab-manager
+        # script/zipapp holding qemu-system-aarch64.exe, vmlinuz,
+        # initramfs.cpio.gz and the CLAP front-end.
+        for base in (Path(sys.argv[0]).resolve().parent,
+                     Path(__file__).resolve().parent):
+            cand = base / "runtime"
+            if (cand / "qemu-system-aarch64.exe").exists():
+                return cand
+        return None
     # Packaged install: runtime lives in a fixed system location.
     system = Path("/usr/lib/clap-arm64-bridge")
     if (system / "bridge_aarch64").exists():
@@ -366,26 +507,38 @@ def default_runtime_src():
 
 
 def install_runtime(paths, src):
-    """Copy the bridge, sysroot and front-end from src into the data dir,
-    then refresh installed front-ends (protocol changes invalidate them).
+    """Copy the runtime components from src into the runtime dir, then
+    refresh installed front-ends (protocol changes invalidate them).
     Every component is validated and staged before anything is swapped:
     a source missing a component leaves the previous complete runtime
     untouched, and a failure mid-swap rolls back to it."""
-    paths.data_dir.mkdir(parents=True, exist_ok=True)
-    # Two source layouts: a project build dir (aarch64/, aarch64-sysroot/,
-    # x86_64/) and a packaged install (flat: bridge_aarch64, sysroot/,
-    # clap-arm64-bridge.clap).
-    if (src / "aarch64" / "bridge_aarch64").exists():
+    paths.runtime_dir.mkdir(parents=True, exist_ok=True)
+    if paths.is_windows:
+        # Windows runtime: qemu-system + kernel + initramfs + the CLAP
+        # front-end, flat in the source dir. Everything in the source dir
+        # is copied -- a Windows qemu build needs its DLLs next to the
+        # .exe -- but the four core files must be present.
+        names = ("qemu-system-aarch64.exe", "vmlinuz",
+                 "initramfs.cpio.gz", "clap-arm64-bridge.clap")
+        for n in names:
+            if not (src / n).exists():
+                fail(f"{src / n} not found in {src}")
+        items = [(s, paths.runtime_dir / s.name)
+                 for s in sorted(src.iterdir()) if s.is_file()]
+    # Two posix source layouts: a project build dir (aarch64/,
+    # aarch64-sysroot/, x86_64/) and a packaged install (flat: bridge_aarch64,
+    # sysroot/, clap-arm64-bridge.clap).
+    elif (src / "aarch64" / "bridge_aarch64").exists():
         items = [
-            (src / "aarch64" / "bridge_aarch64", paths.data_dir / "bridge_aarch64"),
-            (src / "aarch64-sysroot", paths.data_dir / "sysroot"),
-            (src / "x86_64" / "clap-arm64-bridge.clap", paths.data_dir / "clap-arm64-bridge.clap"),
+            (src / "aarch64" / "bridge_aarch64", paths.runtime_dir / "bridge_aarch64"),
+            (src / "aarch64-sysroot", paths.runtime_dir / "sysroot"),
+            (src / "x86_64" / "clap-arm64-bridge.clap", paths.runtime_dir / "clap-arm64-bridge.clap"),
         ]
     else:
         items = [
-            (src / "bridge_aarch64", paths.data_dir / "bridge_aarch64"),
-            (src / "sysroot", paths.data_dir / "sysroot"),
-            (src / "clap-arm64-bridge.clap", paths.data_dir / "clap-arm64-bridge.clap"),
+            (src / "bridge_aarch64", paths.runtime_dir / "bridge_aarch64"),
+            (src / "sysroot", paths.runtime_dir / "sysroot"),
+            (src / "clap-arm64-bridge.clap", paths.runtime_dir / "clap-arm64-bridge.clap"),
         ]
     # Validate all sources before touching the installed runtime: a
     # partial source must not leave a mixed, protocol-incompatible set.
@@ -393,8 +546,8 @@ def install_runtime(paths, src):
         if not s.exists():
             fail(f"{s} not found in {src}")
     reg = paths.load_registry()
-    stage = Path(tempfile.mkdtemp(prefix=".runtime-new-", dir=str(paths.data_dir)))
-    backup = Path(tempfile.mkdtemp(prefix=".runtime-old-", dir=str(paths.data_dir)))
+    stage = Path(tempfile.mkdtemp(prefix=".runtime-new-", dir=str(paths.runtime_dir)))
+    backup = Path(tempfile.mkdtemp(prefix=".runtime-old-", dir=str(paths.runtime_dir)))
     ops = [(stage / d.name, d, backup / d.name) for s, d in items]
     committed = []
     try:
@@ -447,7 +600,7 @@ def install_runtime(paths, src):
 
 
 def cmd_runtime(paths, args):
-    src = Path(args.runtime_src).resolve() if args.runtime_src else default_runtime_src()
+    src = Path(args.runtime_src).resolve() if args.runtime_src else default_runtime_src(paths.platform)
     if not src:
         fail("runtime source not found; pass --from <dir> with the bridge, "
              "sysroot and front-end (project build dir or packaged "
@@ -460,16 +613,21 @@ def ensure_runtime(paths):
     """Provision the per-user runtime automatically on first use, from the
     packaged location (/usr/lib/clap-arm64-bridge), a prefix/tarball
     install, or a project build dir."""
-    have = all(p.exists() for p in (paths.data_dir / "bridge_aarch64",
-                                    paths.data_dir / "sysroot" / "lib" / "ld-linux-aarch64.so.1",
-                                    paths.data_dir / "clap-arm64-bridge.clap"))
+    if paths.is_windows:
+        have = all((paths.runtime_dir / n).exists() for n in
+                   ("qemu-system-aarch64.exe", "vmlinuz",
+                    "initramfs.cpio.gz", "clap-arm64-bridge.clap"))
+    else:
+        have = all(p.exists() for p in (paths.runtime_dir / "bridge_aarch64",
+                                        paths.runtime_dir / "sysroot" / "lib" / "ld-linux-aarch64.so.1",
+                                        paths.runtime_dir / "clap-arm64-bridge.clap"))
     if have:
         return
-    src = default_runtime_src()
+    src = default_runtime_src(paths.platform)
     if not src:
         fail("bridge runtime not found; install the clap-arm64-bridge package "
              "(RPM/DEB/tarball) or run: cab-manager runtime --from <dir>")
-    info(f"first use: installing the bridge runtime from {src} into {paths.data_dir}")
+    info(f"first use: installing the bridge runtime from {src} into {paths.runtime_dir}")
     install_runtime(paths, src)
 
 
@@ -518,14 +676,27 @@ def stage_frontend(paths, reg, plugin, version, so_dest, uid):
         # Copy to a sibling temp file and rename at commit time: a DAW may
         # have the destination .clap mapped; truncating a mapped shared
         # object can crash it (SIGBUS).
-        shutil.copy2(paths.data_dir / "clap-arm64-bridge.clap", fe_stage)
+        shutil.copy2(paths.runtime_dir / "clap-arm64-bridge.clap", fe_stage)
         lines = [
             f"# clap-arm64-bridge sidecar for {plugin.get('name', plugin['id'])} {version.get('version', '')}",
             f"plugin = {so_dest}",
-            f"bridge = {paths.data_dir / 'bridge_aarch64'}",
-            f"sysroot = {paths.data_dir / 'sysroot'}",
-            "qemu = qemu-aarch64",
         ]
+        if paths.is_windows:
+            # The Windows front-end builds its qemu-system launch command
+            # from the runtime dir; the qemu-user bridge/sysroot paths are
+            # meaningless there, so those keys are written empty.
+            lines += [
+                "bridge = ",
+                "sysroot = ",
+                "qemu = ",
+                f"runtime = {paths.runtime_dir}",
+            ]
+        else:
+            lines += [
+                f"bridge = {paths.runtime_dir / 'bridge_aarch64'}",
+                f"sysroot = {paths.runtime_dir / 'sysroot'}",
+                "qemu = qemu-aarch64",
+            ]
         if uid:
             lines.append(f"uid = {uid}")
         lines.append(f"id = {plugin['id']}")
@@ -594,9 +765,9 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
     zip_path = paths.cache_dir / "zips" / f"{pid}-{ver_str}-aarch64.zip"
     if args.force or not verify_cached(zip_path, asset.get("sha256")):
         download(asset["url"], zip_path, asset.get("sha256"))
-    dest_dir = paths.data_dir / "plugins" / pid
-    staging = paths.data_dir / "plugins" / f".{pid}.new"
-    backup = paths.data_dir / "plugins" / f".{pid}.old"
+    dest_dir = paths.plugins_dir / pid
+    staging = paths.plugins_dir / f".{pid}.new"
+    backup = paths.plugins_dir / f".{pid}.old"
     with tempfile.TemporaryDirectory() as td:
         extract_zip(zip_path, Path(td))
         manifest = read_manifest(Path(td))
@@ -850,12 +1021,19 @@ def cmd_list(paths, catalog, args):
 def cmd_path(paths, args):
     print(f"clap dir:   {paths.clap_dir}")
     print(f"data dir:   {paths.data_dir}")
+    if paths.runtime_dir != paths.data_dir:
+        print(f"runtime dir: {paths.runtime_dir}")
     print(f"cache dir:  {paths.cache_dir}")
 
 
 # ---------------------------------------------------------------- main
 
 def main(argv=None):
+    # Windows consoles use a legacy code page (e.g. cp437) that cannot print
+    # non-ASCII plug-in names; replace unencodable characters instead of
+    # crashing. reconfigure() is 3.7+; the hasattr guard skips it on 3.6.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(prog="cab-manager", description=__doc__.splitlines()[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog="run 'cab-manager <command> --help' for help on a "
@@ -905,10 +1083,12 @@ def main(argv=None):
 
     sp = sub.add_parser("runtime", help="install or refresh the per-user bridge runtime",
                         formatter_class=fmt,
-                        description="Copy the bridge (bridge_aarch64), aarch64 sysroot and CLAP "
-                                    "front-end into ~/.local/share/clap-arm64-bridge, and refresh "
-                                    "installed front-ends. Done automatically on the first "
-                                    "install/update; run manually after a package upgrade.",
+                        description="Copy the runtime components (bridge, sysroot and CLAP "
+                                    "front-end on Linux; qemu-system-aarch64.exe, vmlinuz, "
+                                    "initramfs.cpio.gz and the front-end on Windows) into the "
+                                    "per-user runtime dir, and refresh installed front-ends. "
+                                    "Done automatically on the first install/update; run "
+                                    "manually after a package upgrade.",
                         epilog="examples:\n"
                                "  cab-manager runtime                      # auto-detect the source\n"
                                "  cab-manager runtime --from ~/dev/clap-arm64-bridge/build")
