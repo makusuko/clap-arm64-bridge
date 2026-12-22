@@ -33,8 +33,20 @@ class BridgeInstance {
 public:
     /* qemu: the qemu-aarch64 binary; sysroot: the aarch64 library
      * prefix passed as qemu's -L; bridgeBin: the aarch64 bridge
-     * executable. */
-    BridgeInstance(const std::string& qemu, const std::string& sysroot, const std::string& bridgeBin);
+     * executable. shmPath empty (default): memfd + futex transport for
+     * qemu-user. shmPath set: polling transport -- the shared block is
+     * a named file both sides map and both sides spin on the sequence
+     * words (the qemu-system/ivshmem path; the guest gets --map PATH).
+     * The file is sized for one BridgeShared slot; a multi-instance
+     * server carves several slots out of one region.
+     * launchCmd non-empty: run this command (e.g. qemu-system-aarch64
+     * with -kernel/-initrd/-device ivshmem-plain) instead of the
+     * qemu-user exec; implies the polling transport and requires
+     * shmPath. The plug-in path passed to open() must then be a path
+     * inside the guest. */
+    BridgeInstance(const std::string& qemu, const std::string& sysroot,
+                   const std::string& bridgeBin, const std::string& shmPath = "",
+                   const std::vector<std::string>& launchCmd = {});
     ~BridgeInstance();
 
     BridgeInstance(const BridgeInstance&) = delete;

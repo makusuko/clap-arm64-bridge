@@ -63,6 +63,11 @@ run_tests() {
     echo "== bridge end-to-end test =="
     ./build/x86_64/test_host "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
         "$PWD/build/aarch64/test_gain.so" "$PWD/build/x86_64/test_gain.so"
+    echo "== bridge end-to-end test (polling transport) =="
+    rm -f build/poll-shm.bin
+    ./build/x86_64/test_host "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/test_gain.so" "$PWD/build/x86_64/test_gain.so" \
+        "$PWD/build/poll-shm.bin"
     echo "== CLAP front-end test =="
     ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap
     echo "== state transfer round trip =="

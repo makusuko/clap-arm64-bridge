@@ -10,6 +10,7 @@
 #include "bridge_instance.h"
 
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -19,8 +20,10 @@
 #include <string>
 
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -56,23 +59,43 @@ static std::string resolveQemu(const std::string& qemu)
 }
 
 struct BridgeInstance::Impl {
-    std::string qemu, sysroot, bridgeBin;
+    std::string qemu, sysroot, bridgeBin, shmPath;
+    std::vector<std::string> launchCmd;
     int fd = -1;
     BridgeShared* sh = nullptr;
     pid_t pid = -1;
     bool opened = false;
+    bool poll = false; /* polling transport: named file + spin, no futexes */
+    bool vmMode = false; /* launchCmd set: system VM, slow first command */
     BridgeInfo info;
     uint32_t nextRequest = 0;
     std::mutex lock;
 
-    Impl(const std::string& q, const std::string& s, const std::string& b)
-        : qemu(resolveQemu(q)), sysroot(s), bridgeBin(b)
+    Impl(const std::string& q, const std::string& s, const std::string& b,
+         const std::string& shm, const std::vector<std::string>& cmd)
+        : qemu(resolveQemu(q)), sysroot(s), bridgeBin(b), shmPath(shm),
+          launchCmd(cmd), poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty())
     {
-        fd = memfd_create("cab-bridge", MFD_CLOEXEC);
+        if (!cmd.empty() && shm.empty())
+            throw std::runtime_error("launchCmd requires a shared file path");
+        if (poll)
+            /* Polling transport: a named file both sides map. The guest
+             * opens it itself via --map PATH, so the fd is only needed
+             * here for sizing and the initial mapping. */
+            fd = ::open(shmPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        else
+            fd = memfd_create("cab-bridge", MFD_CLOEXEC);
         if (fd < 0)
-            throw std::runtime_error(std::string("memfd_create: ") + strerror(errno));
+            throw std::runtime_error(std::string(poll ? "shm open: " : "memfd_create: ")
+                                     + strerror(errno));
         try {
-            if (ftruncate(fd, (off_t)sizeof(BridgeShared)) != 0)
+            /* Never shrink an existing file: a system-VM backing file
+             * is pre-sized to the power-of-two ivshmem region. */
+            struct stat st;
+            if (fstat(fd, &st) != 0)
+                throw std::runtime_error(std::string("fstat: ") + strerror(errno));
+            if (st.st_size < (off_t)sizeof(BridgeShared)
+                && ftruncate(fd, (off_t)sizeof(BridgeShared)) != 0)
                 throw std::runtime_error(std::string("ftruncate: ") + strerror(errno));
             void* map = mmap(nullptr, sizeof(BridgeShared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             if (map == MAP_FAILED)
@@ -96,15 +119,35 @@ struct BridgeInstance::Impl {
             throw std::runtime_error(std::string("fork: ") + strerror(errno));
         }
         if (pid == 0) {
-            /* Child: become the qemu-user bridge process. The memfd is
+            /* Child: become the bridge process. The memfd is
              * close-on-exec so no other instance's descriptor leaks into
-             * this child; clear the flag only on our own descriptor. */
+             * this child; clear the flag only on our own descriptor.
+             * The polling transport needs no descriptor: the guest opens
+             * the shared file itself via --map PATH. */
             prctl(PR_SET_PDEATHSIG, SIGKILL);
-            fcntl(fd, F_SETFD, 0);
-            std::string fdStr = std::to_string(fd);
-            execlp(qemu.c_str(), qemu.c_str(), "-L", sysroot.c_str(),
-                   bridgeBin.c_str(), fdStr.c_str(), (char*)nullptr);
+            if (!launchCmd.empty()) {
+                /* System-VM launch (qemu-system-aarch64 & co): exec the
+                 * given command; the guest finds the shared block itself. */
+                std::vector<char*> argv;
+                for (auto& a : launchCmd)
+                    argv.push_back(a.data());
+                argv.push_back(nullptr);
+                execvp(argv[0], argv.data());
+            } else if (poll) {
+                execlp(qemu.c_str(), qemu.c_str(), "-L", sysroot.c_str(),
+                       bridgeBin.c_str(), "--map", shmPath.c_str(), (char*)nullptr);
+            } else {
+                fcntl(fd, F_SETFD, 0);
+                std::string fdStr = std::to_string(fd);
+                execlp(qemu.c_str(), qemu.c_str(), "-L", sysroot.c_str(),
+                       bridgeBin.c_str(), fdStr.c_str(), (char*)nullptr);
+            }
             _exit(127);
+        }
+        if (poll) {
+            /* The parent keeps only the mapping, not the descriptor. */
+            ::close(fd);
+            fd = -1;
         }
     }
 
@@ -113,6 +156,8 @@ struct BridgeInstance::Impl {
         closeLocked();
         if (sh) munmap(sh, sizeof(BridgeShared));
         if (fd >= 0) ::close(fd);
+        if (poll && !shmPath.empty())
+            unlink(shmPath.c_str());
     }
 
     bool childDead()
@@ -134,22 +179,44 @@ struct BridgeInstance::Impl {
         sh->command = cmd;
         uint32_t req = ++nextRequest;
         __atomic_store_n(&sh->request, req, __ATOMIC_RELEASE);
-        bridge_futex_wake(&sh->request);
-        for (int waited = 0; waited < timeoutMs; waited += 10) {
-            uint32_t reply = __atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE);
-            if (reply == req)
-                return true;
-            if (childDead()) {
-                opened = false;
-                return false;
+        if (!poll)
+            bridge_futex_wake(&sh->request);
+        if (poll) {
+            /* Polling transport (qemu-system/ivshmem): no futexes cross
+             * the boundary, so spin on the reply word, yielding the
+             * core periodically; the deadline bounds the spin. */
+            const auto deadline = std::chrono::steady_clock::now()
+                                + std::chrono::milliseconds(timeoutMs);
+            for (uint64_t spins = 0;; spins++) {
+                if (__atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE) == req)
+                    return true;
+                if (childDead()) {
+                    opened = false;
+                    return false;
+                }
+                if ((spins & 0xFFF) == 0) {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        break;
+                    sched_yield();
+                }
             }
-            /* FUTEX_WAIT blocks while the word equals the expected
-             * value, so wait on the value we just read, not on the
-             * one we are waiting for. */
-            bridge_futex_wait(&sh->reply, reply, 10);
+        } else {
+            for (int waited = 0; waited < timeoutMs; waited += 10) {
+                uint32_t reply = __atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE);
+                if (reply == req)
+                    return true;
+                if (childDead()) {
+                    opened = false;
+                    return false;
+                }
+                /* FUTEX_WAIT blocks while the word equals the expected
+                 * value, so wait on the value we just read, not on the
+                 * one we are waiting for. */
+                bridge_futex_wait(&sh->reply, reply, 10);
+            }
+            if (__atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE) == req)
+                return true;
         }
-        if (__atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE) == req)
-            return true;
         /* Timed out: the child may still be executing the command and
          * would corrupt the shared block when the next command reuses
          * it. Kill the child; the instance is dead from here on. */
@@ -185,8 +252,9 @@ struct BridgeInstance::Impl {
 };
 
 BridgeInstance::BridgeInstance(const std::string& qemu, const std::string& sysroot,
-                               const std::string& bridgeBin)
-    : impl_(new Impl(qemu, sysroot, bridgeBin))
+                               const std::string& bridgeBin, const std::string& shmPath,
+                               const std::vector<std::string>& launchCmd)
+    : impl_(new Impl(qemu, sysroot, bridgeBin, shmPath, launchCmd))
 {
 }
 
@@ -206,7 +274,9 @@ bool BridgeInstance::open(const std::string& pluginPath, BridgeInfo& out)
         return false;
     memset(im.sh->text, 0, BRIDGE_MAX_TEXT);
     memcpy(im.sh->text, pluginPath.c_str(), pluginPath.size());
-    if (!im.command(BRIDGE_CMD_OPEN) || im.sh->result != 0)
+    /* A system VM needs seconds to boot before the guest bridge first
+     * polls the block; the first command waits accordingly. */
+    if (!im.command(BRIDGE_CMD_OPEN, im.vmMode ? 120000 : 5000) || im.sh->result != 0)
         return false;
     im.info.numParams = im.sh->i0;
     im.info.numInputs = im.sh->i1;
