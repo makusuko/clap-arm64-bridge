@@ -58,15 +58,15 @@ def info(msg):
 # ---------------------------------------------------------------- paths
 
 def platform_layout(platform, root=None, env=None):
-    """Compute cab-manager's per-user directory layout for `platform` (an
-    os.name-style name: "posix" or "nt").
+    """Compute cab-manager's per-user directory layout for `platform`
+    ("posix", "nt" or "mac"; mac is detected from sys.platform).
 
     Returns a dict of *pure* paths (PurePosixPath / PureWindowsPath) so the
     layout of a foreign platform renders with that platform's own separators
-    even when computed on this host (used to test the "nt" branch on Linux);
-    Paths() converts them to concrete host paths for actual I/O. `root`
-    (--root) relocates the posix layout under a test root on every platform.
-    `env` defaults to os.environ.
+    even when computed on this host (used to test the "nt"/"mac" branches on
+    Linux); Paths() converts them to concrete host paths for actual I/O.
+    `root` (--root) relocates the layout under a test root on every
+    platform. `env` defaults to os.environ.
 
     posix:  ~/.clap, ~/.local/share/clap-arm64-bridge (runtime files, plugins/,
             installed.json), ~/.cache/clap-arm64-bridge, ~/.cab-manager.lock
@@ -74,10 +74,25 @@ def platform_layout(platform, root=None, env=None):
             sidecars), and everything else under %LOCALAPPDATA%\\ClapARMBridge:
             runtime\\, plugins\\<id>\\, installed.json, .cab-manager.lock, cache\\
             (LOCALAPPDATA falls back to ~/AppData/Local when unset).
+    mac:    ~/Library/Audio/Plug-Ins/CLAP (the .clap wrapper bundles + .conf
+            sidecars), everything else under
+            ~/Library/Application Support/ClapARMBridge (runtime/, plugins/,
+            installed.json, cache/, .cab-manager.lock).
     """
     env = os.environ if env is None else env
     if root:
         home = Path(root).resolve()
+        if platform == "mac":
+            data = home / "Library" / "Application Support" / "ClapARMBridge"
+            return {
+                "clap_dir": home / "Library" / "Audio" / "Plug-Ins" / "CLAP",
+                "data_dir": data,
+                "runtime_dir": data / "runtime",
+                "plugins_dir": data / "plugins",
+                "registry_file": data / "installed.json",
+                "cache_dir": data / "cache",
+                "lock_file": data / ".cab-manager.lock",
+            }
         data = home / ".local" / "share" / "clap-arm64-bridge"
         # On nt the front-end shares pathDir(runtime) + "\\plugins" with
         # the guest, so runtime and plugins must be siblings under --root
@@ -106,6 +121,18 @@ def platform_layout(platform, root=None, env=None):
             "cache_dir": data / "cache",
             "lock_file": data / ".cab-manager.lock",
         }
+    if platform == "mac":
+        home = PurePosixPath(env.get("HOME") or str(Path.home()))
+        data = home / "Library" / "Application Support" / "ClapARMBridge"
+        return {
+            "clap_dir": home / "Library" / "Audio" / "Plug-Ins" / "CLAP",
+            "data_dir": data,
+            "runtime_dir": data / "runtime",
+            "plugins_dir": data / "plugins",
+            "registry_file": data / "installed.json",
+            "cache_dir": data / "cache",
+            "lock_file": data / ".cab-manager.lock",
+        }
     home = PurePosixPath(str(Path.home()))
     xdg_data = env.get("XDG_DATA_HOME")
     data = (PurePosixPath(xdg_data) if xdg_data
@@ -126,8 +153,14 @@ def platform_layout(platform, root=None, env=None):
 
 class Paths:
     def __init__(self, root=None):
-        self.platform = "nt" if os.name == "nt" else "posix"
+        if os.name == "nt":
+            self.platform = "nt"
+        elif sys.platform == "darwin":
+            self.platform = "mac"
+        else:
+            self.platform = "posix"
         self.is_windows = self.platform == "nt"
+        self.is_mac = self.platform == "mac"
         layout = platform_layout(self.platform, root)
         # Concrete host paths for I/O (platform_layout returns pure paths so
         # foreign layouts render with their own separators).
@@ -468,20 +501,27 @@ def find_so(extract_dir, manifest):
 
 def default_runtime_src(platform=None):
     """Locate the runtime source dir. `platform` is the Paths platform
-    ("nt"/"posix"); defaults to the host's os.name."""
+    ("nt"/"posix"/"mac"); defaults to the host platform."""
     if platform is None:
-        platform = "nt" if os.name == "nt" else "posix"
+        if os.name == "nt":
+            platform = "nt"
+        elif sys.platform == "darwin":
+            platform = "mac"
+        else:
+            platform = "posix"
     env = os.environ.get("CAB_RUNTIME_SRC")
     if env:
         return Path(env)
-    if platform == "nt":
-        # Windows runtime: a 'runtime' folder next to the cab-manager
-        # script/zipapp holding qemu-system-aarch64.exe, vmlinuz,
-        # initramfs.cpio.gz and the CLAP front-end.
+    if platform == "nt" or platform == "mac":
+        # Windows/macOS runtime: a 'runtime' folder next to the cab-manager
+        # script/zipapp holding qemu-system-aarch64(.exe), vmlinuz,
+        # initramfs.cpio.gz and the CLAP front-end (-bundle on mac).
+        # Marker file proving the folder is a runtime dir:
+        marker = "qemu-system-aarch64.exe" if platform == "nt" else "vmlinuz"
         for base in (Path(sys.argv[0]).resolve().parent,
                      Path(__file__).resolve().parent):
             cand = base / "runtime"
-            if (cand / "qemu-system-aarch64.exe").exists():
+            if (cand / marker).exists():
                 return cand
         return None
     # Packaged install: runtime lives in a fixed system location.
@@ -525,6 +565,23 @@ def install_runtime(paths, src):
                 fail(f"{src / n} not found in {src}")
         items = [(s, paths.runtime_dir / s.name)
                  for s in sorted(src.iterdir()) if s.is_file()]
+    elif paths.is_mac:
+        # macOS runtime: kernel + initramfs + the front-end bundle
+        # template, flat in the source dir (the DMG payload's runtime/
+        # folder). qemu-system-aarch64 is optional: the install script
+        # copies it from Homebrew when present, and the front-end falls
+        # back to PATH otherwise.
+        names = ("vmlinuz", "initramfs.cpio.gz")
+        for n in names:
+            if not (src / n).exists():
+                fail(f"{src / n} not found in {src}")
+        # The bundle is a directory: existence of the dir alone would let
+        # an empty bundle replace a working runtime.
+        bundle_exe = (src / "clap-arm64-bridge.clap" / "Contents" / "MacOS" /
+                      "clap-arm64-bridge")
+        if not bundle_exe.is_file():
+            fail(f"{bundle_exe} not found in {src}")
+        items = [(s, paths.runtime_dir / s.name) for s in sorted(src.iterdir())]
     # Two posix source layouts: a project build dir (aarch64/,
     # aarch64-sysroot/, x86_64/) and a packaged install (flat: bridge_aarch64,
     # sysroot/, clap-arm64-bridge.clap).
@@ -557,8 +614,11 @@ def install_runtime(paths, src):
             if s.is_dir():
                 # symlinks=True: the exported sysroot's bin/ holds absolute
                 # symlinks into the build container; keep links as links and
-                # skip bin/ (the runtime only needs lib/).
-                shutil.copytree(s, t, symlinks=True, ignore=shutil.ignore_patterns("bin"))
+                # skip bin/ (the runtime only needs lib/). Other directories
+                # (the macOS .clap bundle) are copied whole.
+                ignore = (shutil.ignore_patterns("bin")
+                          if d.name == "sysroot" else None)
+                shutil.copytree(s, t, symlinks=True, ignore=ignore)
             else:
                 shutil.copy2(s, t)
         # Stage the refreshed front-ends next to their destinations (same
@@ -575,7 +635,10 @@ def install_runtime(paths, src):
             # Register the op before copying so a failed copy still gets
             # cleaned up by the finally below.
             ops.append((tmp, clap, clap.with_name(clap.name + ".old")))
-            shutil.copy2(stage / "clap-arm64-bridge.clap", tmp)
+            if paths.is_mac:
+                shutil.copytree(stage / "clap-arm64-bridge.clap", tmp)
+            else:
+                shutil.copy2(stage / "clap-arm64-bridge.clap", tmp)
         # Commit: swap the whole set in, keeping the previous one as
         # backup until every piece is in place.
         try:
@@ -617,6 +680,11 @@ def ensure_runtime(paths):
         have = all((paths.runtime_dir / n).exists() for n in
                    ("qemu-system-aarch64.exe", "vmlinuz",
                     "initramfs.cpio.gz", "clap-arm64-bridge.clap"))
+    elif paths.is_mac:
+        have = all(p.exists() for p in (
+            paths.runtime_dir / "vmlinuz",
+            paths.runtime_dir / "initramfs.cpio.gz",
+            paths.runtime_dir / "clap-arm64-bridge.clap" / "Contents" / "MacOS" / "clap-arm64-bridge"))
     else:
         have = all(p.exists() for p in (paths.runtime_dir / "bridge_aarch64",
                                         paths.runtime_dir / "sysroot" / "lib" / "ld-linux-aarch64.so.1",
@@ -626,7 +694,8 @@ def ensure_runtime(paths):
     src = default_runtime_src(paths.platform)
     if not src:
         fail("bridge runtime not found; install the clap-arm64-bridge package "
-             "(RPM/DEB/tarball) or run: cab-manager runtime --from <dir>")
+             "(RPM/DEB/tarball, Windows zip, macOS DMG) or run: "
+             "cab-manager runtime --from <dir>")
     info(f"first use: installing the bridge runtime from {src} into {paths.runtime_dir}")
     install_runtime(paths, src)
 
@@ -675,14 +744,19 @@ def stage_frontend(paths, reg, plugin, version, so_dest, uid):
     try:
         # Copy to a sibling temp file and rename at commit time: a DAW may
         # have the destination .clap mapped; truncating a mapped shared
-        # object can crash it (SIGBUS).
-        shutil.copy2(paths.runtime_dir / "clap-arm64-bridge.clap", fe_stage)
+        # object can crash it (SIGBUS). On macOS the wrapper is a bundle
+        # directory, copied the same way.
+        fe_src = paths.runtime_dir / "clap-arm64-bridge.clap"
+        if paths.is_mac:
+            shutil.copytree(fe_src, fe_stage)
+        else:
+            shutil.copy2(fe_src, fe_stage)
         lines = [
             f"# clap-arm64-bridge sidecar for {plugin.get('name', plugin['id'])} {version.get('version', '')}",
             f"plugin = {so_dest}",
         ]
-        if paths.is_windows:
-            # The Windows front-end builds its qemu-system launch command
+        if paths.is_windows or paths.is_mac:
+            # The system-VM front-ends build their qemu launch command
             # from the runtime dir; the qemu-user bridge/sysroot paths are
             # meaningless there, so those keys are written empty.
             lines += [
