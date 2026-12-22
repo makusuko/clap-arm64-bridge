@@ -27,6 +27,27 @@ README.md for the architecture.
 - The shared futexes must stay shared (non-PRIVATE): both processes map the
   same memfd and the kernel keys the futex on the file page, which is what
   lets wakes cross the qemu-user boundary.
+- Second transport (system VM / Windows path): `bridge_aarch64 --map PATH`
+  mmaps the shared block from a file (an ivshmem BAR via sysfs
+  `resource2` under qemu-system, or a plain file) and **polls** the sequence
+  words; the host side is `BridgeInstance` with `shmPath` (polling) or
+  `launchCmd` (qemu-system launch). No futexes cross that boundary — never
+  add any. ivshmem facts: BAR2 is the shared memory, BAR0 is a 256-byte
+  register block; the guest kernel needs the default highmem machine
+  layout (mem64 window) to assign the 64-bit BAR, and maps it via
+  `/sys/bus/pci/devices/*/resource2` with no driver. Because no driver
+  binds the device, the guest must enable PCI memory decode first
+  (pwrite 0x0006 at config offset 0x04) or every BAR read returns
+  0xffffffff. The BAR maps as **device memory** on arm64: wide, unaligned
+  or SIMD accesses fault, so no pointer into the block may escape to
+  libc/plug-in code in --map mode — bulk data bounces through
+  normal-memory buffers with aligned 32-bit copies (shm_read/shm_write
+  in bridge_main.c). Scalar field accesses stay direct. `tests/vm-test.sh`
+  runs the full bridge suite against a qemu-system guest this way.
+- The exported `build/aarch64-sysroot` is a **runtime** prefix, trimmed by
+  `trim_sysroot` in build.sh to the ELF loader + versioned shared libraries
+  (~6 MB): no headers, binaries, static libs or sanitizers. Keep it that
+  small — guest images and packages copy it.
 - Sequence words (`request`/`reply`) are published with `__ATOMIC_RELEASE`
   and observed with `__ATOMIC_ACQUIRE` on both sides; payload fields are
   ordered against them. A command timeout kills the bridge child — never

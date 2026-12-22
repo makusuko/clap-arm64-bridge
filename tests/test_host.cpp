@@ -5,11 +5,20 @@
  * bridge and check it against the same plug-in loaded directly
  * (x86_64). Usage:
  *
- *   test_host QEMU SYSROOT BRIDGE_BIN PLUGIN_AARCH64 [PLUGIN_X86_64] */
+ *   test_host QEMU SYSROOT BRIDGE_BIN PLUGIN_AARCH64 [PLUGIN_X86_64] [SHM_PATH]
+ *
+ * With SHM_PATH the polling transport is exercised (named shared file,
+ * both sides spin) instead of the default memfd + futex transport.
+ * With CAB_VM_LAUNCH set (space-separated command, e.g. qemu-system-
+ * aarch64 ...), that command is exec'd instead of the qemu-user exec
+ * and PLUGIN_AARCH64 is the in-guest path; the native reference check
+ * is skipped. Used by tests/vm-test.sh. */
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <string>
 #include <vector>
 
 #include "bridge_instance.h"
@@ -64,11 +73,38 @@ struct DirectPlugin {
 int main(int argc, char** argv)
 {
     if (argc < 5) {
-        fprintf(stderr, "usage: test_host QEMU SYSROOT BRIDGE_BIN PLUGIN_AARCH64 [PLUGIN_X86_64]\n");
+        fprintf(stderr, "usage: test_host QEMU SYSROOT BRIDGE_BIN PLUGIN_AARCH64 [PLUGIN_X86_64] [SHM_PATH]\n");
         return 2;
     }
 
-    cab::BridgeInstance bridge(argv[1], argv[2], argv[3]);
+    /* argv[5] is the native reference plug-in, argv[6] the optional
+     * polling-transport shared file (see the header comment). */
+    const char* refPlugin = nullptr;
+    const char* shmPath = nullptr;
+    if (argc >= 6) {
+        refPlugin = argv[5];
+        if (argc >= 7)
+            shmPath = argv[6];
+    }
+    std::vector<std::string> launchCmd;
+    if (const char* vm = getenv("CAB_VM_LAUNCH")) {
+        std::string s(vm);
+        size_t pos = 0;
+        while (pos < s.size()) {
+            while (pos < s.size() && s[pos] == ' ')
+                pos++;
+            if (pos >= s.size())
+                break;
+            size_t next = s.find(' ', pos);
+            launchCmd.push_back(s.substr(pos, next - pos));
+            if (next == std::string::npos)
+                break;
+            pos = next + 1;
+        }
+        if (!launchCmd.empty())
+            refPlugin = nullptr;
+    }
+    cab::BridgeInstance bridge(argv[1], argv[2], argv[3], shmPath ? shmPath : "", launchCmd);
     cab::BridgeInfo info;
     check(bridge.open(argv[4], info), "bridge opens the aarch64 plug-in");
     if (!bridge.isOpen())
@@ -108,9 +144,9 @@ int main(int argc, char** argv)
     check(bridge.setState(state.data(), state.size()), "setState accepted");
     check(std::fabs(bridge.getParam(0) - 0.5f) < 1e-6f, "state restore brings the parameter back");
 
-    if (argc >= 6) {
+    if (refPlugin) {
         DirectPlugin ref;
-        check(ref.load(argv[5]), "native reference plug-in loads");
+        check(ref.load(refPlugin), "native reference plug-in loads");
         if (ref.e) {
             ref.e->setParameter(ref.e, 0, 0.5f);
             std::vector<float> rL(frames), rR(frames);

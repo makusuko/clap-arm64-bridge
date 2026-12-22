@@ -9,9 +9,20 @@
  *
  * FD is the host's memfd holding a BridgeShared (bridge_protocol.h).
  * No CLAP, no JUCE here: only the plug-in, the VST2 ABI declarations
- * and libc, so the emulated side stays small. */
+ * and libc, so the emulated side stays small.
+ *
+ * Alternative transport for qemu-system (the Windows path): the host
+ * shares the block through an ivshmem PCI BAR, which the guest maps
+ * from sysfs. Futexes cannot cross that boundary, so both sides poll
+ * the sequence words instead. The BAR maps as device memory on arm64,
+ * so bulk data bounces through normal-memory buffers (see below).
+ *
+ *   bridge_aarch64 --map /sys/bus/pci/devices/0000:00:01.0/resource2
+ *
+ * (A plain file works too -- same code path, handy for tests.) */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +33,7 @@
 #include "bridge_sync.h"
 
 static BridgeShared* sh;
+static int poll_transport; /* --map mode: poll sequence words, no futexes */
 static Vst2Effect* effect;
 static void* library;
 static float sampleRate = 44100.0f;
@@ -36,6 +48,61 @@ static Vst2MidiEvent midiEvents[BRIDGE_MAX_EVENTS];
 static Vst2Events vstEvents;
 static float* inPtrs[BRIDGE_MAX_CHANNELS];
 static float* outPtrs[BRIDGE_MAX_CHANNELS];
+
+/* In --map mode the shared block can be device memory (an ivshmem BAR
+ * mapped through sysfs): wide, unaligned or SIMD accesses fault there
+ * (observed: alignment fault in ld-linux reading the plug-in path at
+ * sh->text, offset 92 -- 4-byte aligned only). Scalar field accesses
+ * are aligned 32/64-bit loads/stores and stay direct, but no pointer
+ * into the block may escape to libc or plug-in code: bulk data goes
+ * through these normal-memory bounce buffers with aligned 32-bit
+ * copies (byte tails use single-byte accesses, also legal there). */
+static char bounceText[BRIDGE_MAX_TEXT];
+static uint8_t bounceData[BRIDGE_MAX_DATA];
+static float bounceIn[BRIDGE_MAX_CHANNELS][BRIDGE_MAX_FRAMES];
+static float bounceOut[BRIDGE_MAX_CHANNELS][BRIDGE_MAX_FRAMES];
+
+static void shm_read(void* dst, const volatile void* src, size_t bytes)
+{
+    size_t n = bytes / 4, i;
+    uint32_t* d = dst;
+    const volatile uint32_t* s = src;
+    for (i = 0; i < n; i++)
+        d[i] = s[i];
+    for (i = n * 4; i < bytes; i++)
+        ((uint8_t*)dst)[i] = ((const volatile uint8_t*)src)[i];
+}
+
+static void shm_write(volatile void* dst, const void* src, size_t bytes)
+{
+    size_t n = bytes / 4, i;
+    volatile uint32_t* d = dst;
+    const uint32_t* s = src;
+    for (i = 0; i < n; i++)
+        d[i] = s[i];
+    for (i = n * 4; i < bytes; i++)
+        ((volatile uint8_t*)dst)[i] = ((const uint8_t*)src)[i];
+}
+
+/* Normal-memory view of the block's text field. */
+static const char* sh_text_in(void)
+{
+    if (!poll_transport)
+        return sh->text;
+    shm_read(bounceText, sh->text, BRIDGE_MAX_TEXT);
+    bounceText[BRIDGE_MAX_TEXT - 1] = '\0';
+    return bounceText;
+}
+
+static void sh_text_out(const char* s)
+{
+    if (!poll_transport) {
+        snprintf(sh->text, BRIDGE_MAX_TEXT, "%s", s);
+        return;
+    }
+    snprintf(bounceText, sizeof bounceText, "%s", s);
+    shm_write(sh->text, bounceText, BRIDGE_MAX_TEXT);
+}
 
 static void fillTimeInfo(void)
 {
@@ -71,21 +138,22 @@ static intptr_t hostCallback(Vst2Effect* e, int32_t opcode, int32_t index, intpt
 
 static int cmdOpen(void)
 {
-    library = dlopen(sh->text, RTLD_NOW | RTLD_LOCAL);
+    const char* path = sh_text_in();
+    library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!library) {
-        fprintf(stderr, "bridge: dlopen %s: %s\n", sh->text, dlerror());
+        fprintf(stderr, "bridge: dlopen %s: %s\n", path, dlerror());
         return -1;
     }
     Vst2EntryPoint entry = (Vst2EntryPoint)dlsym(library, "VSTPluginMain");
     if (!entry) {
-        fprintf(stderr, "bridge: %s has no VSTPluginMain\n", sh->text);
+        fprintf(stderr, "bridge: %s has no VSTPluginMain\n", path);
         dlclose(library);
         library = NULL;
         return -1;
     }
     effect = entry(hostCallback);
     if (!effect || effect->magic != VST2_MAGIC) {
-        fprintf(stderr, "bridge: %s returned a bad effect\n", sh->text);
+        fprintf(stderr, "bridge: %s returned a bad effect\n", path);
         dlclose(library);
         library = NULL;
         effect = NULL;
@@ -113,7 +181,7 @@ static int cmdOpen(void)
     sh->i5 = effect->initialDelay;
     char name[64] = { 0 };
     effect->dispatcher(effect, VST2_OP_GET_EFFECT_NAME, 0, 0, name, 0.0f);
-    snprintf(sh->text, BRIDGE_MAX_TEXT, "%s", name);
+    sh_text_out(name);
     return 0;
 }
 
@@ -149,7 +217,13 @@ static int cmdProcess(void)
         m->type = VST2_MIDI_EVENT_TYPE;
         m->byteSize = (int32_t)sizeof(Vst2MidiEvent);
         m->deltaFrames = sh->events[k].deltaFrames;
-        memcpy(m->data, sh->events[k].data, 4);
+        if (poll_transport) {
+            uint32_t w;
+            shm_read(&w, sh->events[k].data, 4);
+            memcpy(m->data, &w, 4);
+        } else {
+            memcpy(m->data, sh->events[k].data, 4);
+        }
         vstEvents.events[k] = m;
     }
     vstEvents.count = (int32_t)n;
@@ -159,9 +233,27 @@ static int cmdProcess(void)
 
     int32_t nich = effect->numInputs < BRIDGE_MAX_CHANNELS ? effect->numInputs : BRIDGE_MAX_CHANNELS;
     int32_t noch = effect->numOutputs < BRIDGE_MAX_CHANNELS ? effect->numOutputs : BRIDGE_MAX_CHANNELS;
-    for (int32_t c = 0; c < nich; c++) inPtrs[c] = sh->inputs[c];
-    for (int32_t c = 0; c < noch; c++) outPtrs[c] = sh->outputs[c];
+    if (!poll_transport) {
+        for (int32_t c = 0; c < nich; c++) inPtrs[c] = sh->inputs[c];
+        for (int32_t c = 0; c < noch; c++) outPtrs[c] = sh->outputs[c];
+    } else {
+        /* Device-memory block: the plug-in must not get pointers into
+         * it (its DSP uses wide/SIMD accesses). Bounce through normal
+         * memory; the host pre-zeroes the block's outputs, and the
+         * bounce outputs are zeroed to match. */
+        for (int32_t c = 0; c < nich; c++) {
+            shm_read(bounceIn[c], sh->inputs[c], (size_t)frames * 4);
+            inPtrs[c] = bounceIn[c];
+        }
+        for (int32_t c = 0; c < noch; c++) {
+            memset(bounceOut[c], 0, (size_t)frames * 4);
+            outPtrs[c] = bounceOut[c];
+        }
+    }
     effect->processReplacing(effect, inPtrs, outPtrs, (int32_t)frames);
+    if (poll_transport)
+        for (int32_t c = 0; c < noch; c++)
+            shm_write(sh->outputs[c], bounceOut[c], (size_t)frames * 4);
 
     samplePos += frames;
     ppqPos += (double)frames / sampleRate * (tempo / 60.0);
@@ -172,7 +264,7 @@ static int cmdParamText(int32_t opcode)
 {
     char buf[128] = { 0 };
     effect->dispatcher(effect, opcode, sh->i0, 0, buf, 0.0f);
-    snprintf(sh->text, BRIDGE_MAX_TEXT, "%s", buf);
+    sh_text_out(buf);
     return 0;
 }
 
@@ -184,7 +276,10 @@ static int cmdGetState(void)
         return -1; /* no chunk: the host falls back to parameters */
     if (size > BRIDGE_MAX_DATA)
         return -2; /* too large for the shared block: the save must fail */
-    memcpy(sh->data, chunk, (size_t)size);
+    if (poll_transport)
+        shm_write(sh->data, chunk, (size_t)size);
+    else
+        memcpy(sh->data, chunk, (size_t)size);
     sh->dataSize = (uint32_t)size;
     return 0;
 }
@@ -192,12 +287,31 @@ static int cmdGetState(void)
 int main(int argc, char** argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: bridge_aarch64 FD\n");
+        fprintf(stderr, "usage: bridge_aarch64 FD | --map PATH\n");
         return 2;
     }
-    int fd = atoi(argv[1]);
     size_t size = sizeof(BridgeShared);
-    sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (!strcmp(argv[1], "--map")) {
+        /* Polling transport: the shared block lives in a file the host
+         * also maps (an ivshmem BAR via sysfs under qemu-system, or a
+         * plain file). No futexes cross this boundary -- both sides
+         * poll the sequence words. */
+        if (argc < 3) {
+            fprintf(stderr, "usage: bridge_aarch64 --map PATH\n");
+            return 2;
+        }
+        int fd = open(argv[2], O_RDWR);
+        if (fd < 0) {
+            perror("bridge: open");
+            return 1;
+        }
+        sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        poll_transport = 1;
+    } else {
+        int fd = atoi(argv[1]);
+        sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
     if (sh == MAP_FAILED) {
         perror("bridge: mmap");
         return 1;
@@ -210,8 +324,12 @@ int main(int argc, char** argv)
     uint32_t handled = 0;
     for (;;) {
         uint32_t req;
-        while ((req = __atomic_load_n(&sh->request, __ATOMIC_ACQUIRE)) == handled)
-            bridge_futex_wait(&sh->request, handled, 100);
+        while ((req = __atomic_load_n(&sh->request, __ATOMIC_ACQUIRE)) == handled) {
+            if (poll_transport)
+                __asm__ volatile("yield" ::: "memory"); /* dedicated vCPU */
+            else
+                bridge_futex_wait(&sh->request, handled, 100);
+        }
         handled = req;
 
         int32_t result = -1;
@@ -267,8 +385,16 @@ int main(int argc, char** argv)
                 /* VST2 defines no reliable verdict for effSetChunk:
                  * JUCE plug-ins apply the chunk and return 0. Report
                  * delivery success; the host rescan picks up values. */
+                uint32_t n = sh->dataSize;
+                if (n > BRIDGE_MAX_DATA)
+                    n = BRIDGE_MAX_DATA;
+                const void* chunk = sh->data;
+                if (poll_transport) {
+                    shm_read(bounceData, sh->data, n);
+                    chunk = bounceData;
+                }
                 effect->dispatcher(effect, VST2_OP_SET_CHUNK, sh->i0,
-                                   sh->dataSize, sh->data, 0.0f);
+                                   n, (void*)chunk, 0.0f);
                 result = 0;
             }
             break;
@@ -279,7 +405,7 @@ int main(int argc, char** argv)
                                                 sh->i0, 0, buf, 0.0f);
                 if (r <= 0 || !buf[0])
                     snprintf(buf, sizeof buf, "Program %d", (int)sh->i0 + 1);
-                snprintf(sh->text, BRIDGE_MAX_TEXT, "%s", buf);
+                sh_text_out(buf);
                 result = 0;
             }
             break;
@@ -310,7 +436,7 @@ int main(int argc, char** argv)
                 sh->f1 = effect->getParameter(effect, sh->i0);
                 char buf[128] = { 0 };
                 effect->dispatcher(effect, VST2_OP_GET_PARAM_DISPLAY, sh->i0, 0, buf, 0.0f);
-                snprintf(sh->text, BRIDGE_MAX_TEXT, "%s", buf);
+                sh_text_out(buf);
                 effect->setParameter(effect, sh->i0, old);
                 result = 0;
             }
@@ -319,15 +445,14 @@ int main(int argc, char** argv)
             if (effect) {
                 /* Atomic text parse: effString2Parameter sets the parameter
                  * as a side effect; read value + display, then restore. */
-                char input[BRIDGE_MAX_TEXT];
-                snprintf(input, sizeof input, "%s", sh->text);
+                const char* input = sh_text_in();
                 float old = effect->getParameter(effect, sh->i0);
                 intptr_t r = effect->dispatcher(effect, VST2_OP_STRING_TO_PARAMETER,
-                                                sh->i0, 0, input, 0.0f);
+                                                sh->i0, 0, (void*)input, 0.0f);
                 sh->f1 = effect->getParameter(effect, sh->i0);
                 char buf[128] = { 0 };
                 effect->dispatcher(effect, VST2_OP_GET_PARAM_DISPLAY, sh->i0, 0, buf, 0.0f);
-                snprintf(sh->text, BRIDGE_MAX_TEXT, "%s", buf);
+                sh_text_out(buf);
                 effect->setParameter(effect, sh->i0, old);
                 result = (int32_t)r;
             }
@@ -351,7 +476,8 @@ int main(int argc, char** argv)
 
         sh->result = result;
         __atomic_store_n(&sh->reply, handled, __ATOMIC_RELEASE);
-        bridge_futex_wake(&sh->reply);
+        if (!poll_transport)
+            bridge_futex_wake(&sh->reply);
         if (cmd == BRIDGE_CMD_CLOSE)
             break;
     }

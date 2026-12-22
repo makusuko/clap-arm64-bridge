@@ -23,6 +23,17 @@ under `qemu-aarch64` user-mode emulation; both processes map the same memfd,
 so the kernel keys the shared futexes on the file page and a wake on one side
 reaches the other, across the emulation boundary.
 
+**Second transport (system VM, the Windows path).** Where qemu-user does not
+exist (Windows), the same protocol runs inside `qemu-system-aarch64`: a minimal
+aarch64 Linux guest boots the same `bridge_aarch64` binary, and the shared
+block lives in an ivshmem PCI BAR backed by a host file both sides map.
+Futexes cannot cross that boundary, so both sides **poll** the sequence words
+(`bridge_aarch64 --map PATH` on the guest, the polling transport in
+`BridgeInstance` on the host). The BAR maps as device memory on arm64, so the
+guest bounces bulk data through normal-memory buffers. The protocol struct is
+identical; only the transport differs. `tests/vm-test.sh` proves this path end
+to end on Linux before any Windows code exists.
+
 ## Status
 
 Working end to end (see `./build.sh test`), validated with the official
@@ -89,14 +100,23 @@ Requires: a C++ compiler, an aarch64 cross compiler with its libc, and
 ```
 
 The podman build also exports the container's aarch64 sysroot to
-`build/aarch64-sysroot/`, so `./build.sh test` runs the bridged binaries
-against the same libraries they were built with, on any host with qemu-user.
+`build/aarch64-sysroot/`, trimmed to the runtime set (ELF loader +
+versioned shared libraries, ~6 MB; no headers, binaries or static libs),
+so `./build.sh test` runs the bridged binaries against the same libraries
+they were built with, on any host with qemu-user.
 
 ## Testing
 
 - `./build.sh test` — bridge end-to-end (bridged output vs the native x86_64
-  build, bit for bit), the CLAP front-end host test, the protocol layout
-  diff, and a state round trip. Everything must print `RESULT: ALL PASS`.
+  build, bit for bit) over **both** transports (memfd+futex and the polling
+  transport), the CLAP front-end host test, the protocol layout diff, and a
+  state round trip. Everything must print `RESULT: ALL PASS`.
+- `tests/vm-test.sh GUEST_IMAGE_DIR` — the system-VM path: boots an aarch64
+  guest under qemu-system-aarch64 with an ivshmem shared region and runs the
+  same bridge test suite through the polling transport. The guest image
+  (kernel + initramfs with the bridge, a plug-in and the trimmed runtime
+  libraries) is built outside the repo; the directory needs `vmlinuz`,
+  `initramfs.cpio.gz` and `size.txt` (power-of-two region size).
 - `./build.sh real [plugin-id ...]` — installs real Open MPC aarch64
   plug-ins **through cab-manager itself** into `build/real-root/` (downloads
   cached there; default set `poli-shhhhh` + `sinwarp`, override with
@@ -258,9 +278,10 @@ system libraries.
 
 ## Known limitations
 
-- **Linux only.** The bridge process is an ELF aarch64 binary under
-  qemu-user; there is no Windows host side (a Windows DAW would need a
-  WSL2 + TCP variant of the same design).
+- **Linux host only so far.** The production front-end targets qemu-user;
+  the system-VM transport (qemu-system + ivshmem, polling) is proven end to
+  end on Linux (`tests/vm-test.sh`) and is the base for the planned Windows
+  host side (MinGW front-end + qemu-system-aarch64 for Windows).
 - **No GUI extension** — the DAW's generic parameter UI is used.
 - **One audio port** per direction, up to 8 channels, 32-bit float audio only
   (no `data64`). Activation is **refused** for blocks over 16384 frames
@@ -298,6 +319,7 @@ tests/clap_host_test.cpp   a minimal CLAP host driving the .clap
 tests/layout_dump.c        protocol layout dump, diffed across arches
 tests/state_tool.cpp       state chunk export/import tool (project transfer)
 tests/real-plugins.sh      real Open MPC plug-in tests (installs via cab-manager)
+tests/vm-test.sh           system-VM test (qemu-system + ivshmem, polling)
 tests/validate.sh          clap-validator runner
 tools/cab_manager.py       the catalog + install CLI (built into build/cab-manager)
 packaging/                 RPM/DEB/tarball packaging, man pages, install.sh
