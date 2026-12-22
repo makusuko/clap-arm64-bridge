@@ -1,9 +1,10 @@
 # clap-arm64-bridge
 
 Run aarch64 Linux VST2 plug-ins (e.g. Open MPC plug-ins for Akai MPC OS) on an
-x86_64 Linux or Windows host inside CLAP-capable DAWs: a native CLAP front-end,
-the real plug-in in a qemu-user process (Linux) or a qemu-system-aarch64 guest
-(Windows), shared memory between them. See README.md for the architecture.
+x86_64 Linux, Windows or macOS host inside CLAP-capable DAWs: a native CLAP
+front-end, the real plug-in in a qemu-user process (Linux) or a
+qemu-system-aarch64 guest (Windows/macOS), shared memory between them. See
+README.md for the architecture.
 
 - Build: `./build.sh` (auto: podman/Debian bookworm when the local aarch64
   sysroot is missing), `./build.sh podman`, `./build.sh local`.
@@ -11,6 +12,8 @@ the real plug-in in a qemu-user process (Linux) or a qemu-system-aarch64 guest
   win-test.exe + layout dump; static libgcc/libstdc++ so no MinGW runtime
   DLLs are needed). `./build.sh windows` also diffs the MinGW layout dump
   (run under Wine) against the native one.
+  macOS cross-build: `./build.sh macos` (zig + llvm-lipo; universal2 .clap
+  bundle + clap_host_test).
 - Test: `./build.sh test` — bridge end-to-end + CLAP front-end tests on the
   host; both must print `RESULT: ALL PASS`. `./build.sh real` additionally
   installs real Open MPC plug-ins via cab-manager into `build/real-root/`
@@ -162,4 +165,26 @@ the real plug-in in a qemu-user process (Linux) or a qemu-system-aarch64 guest
   Windows qemu build needs its DLLs next to the .exe) after validating the
   four core files, and sidecars carry `runtime = <dir>` with empty
   bridge/sysroot/qemu keys.
+- macOS: `./build.sh macos` cross-builds the front-end with **zig**
+  (x86_64-macos + aarch64-macos slices, `llvm-lipo` -> universal2) into
+  `build/macos/clap-arm64-bridge.clap` (Contents/MacOS binary +
+  Contents/Info.plist) plus a universal2 clap_host_test. The `__APPLE__`
+  path in clap_entry.cpp launches qemu with the RAM-backed transport
+  (`-machine virt,accel=hvf:tcg,memory-backend=mem`, `-cpu max`, per-instance
+  mkdtemp dir with guestram.bin + ctl share, removed via removeVmTemp when
+  the bridge dies); bridge_instance.cpp compiles out memfd_create/prctl/
+  futexes on Darwin (qemu-user mode throws there). cab_manager detects
+  macOS via sys.platform == "darwin" -> platform "mac"
+  (`platform_layout("mac")`: wrappers as .clap **bundles** into
+  ~/Library/Audio/Plug-Ins/CLAP, data under
+  ~/Library/Application Support/ClapARMBridge); the front-end falls back
+  to the bundle-level `<Name>.clap.conf` sidecar when the host passes the
+  Mach-O path inside the bundle. `packaging/build-macos-pkg.sh` ships
+  payload + tar.gz + install.command everywhere and a .dmg via hdiutil
+  only on a Mac (no working HFS+ writer on Linux: libdmg-hfsplus
+  segfaults, Debian hp* tools cannot read modern volumes; Darling's
+  hdiutil is a stub with attach/detach only, no create). Tests:
+  `tests/darling-frontend-test.sh` (full macOS stack under Darling:
+  installer + installed bundle + VM + plug-in) and
+  `python3 tests/cab-manager-mac-test.py`.
 - Four-space indentation. Conventional Commits.

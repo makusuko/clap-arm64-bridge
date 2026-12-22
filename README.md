@@ -77,18 +77,23 @@ Working end to end (see `./build.sh test`), validated with the official
   guest init hands the block's physical address to the host through a
   small rw 9p control share. Proven end to end with the full bridge
   suite both on Linux qemu (`tests/ram-test.sh`) and on **macOS qemu
-  10.2 running under Darling** (`tests/darling-test.sh`). The transport
-  is host-arch independent, so it works on Apple Silicon too; there the
-  aarch64 guest can additionally run accelerated — query
-  `qemu-system-aarch64 -accel help` and pass `-machine accel=hvf:tcg`
-  when hvf is listed (the colon fallback belongs to the machine
-  property, not `-accel`; the Homebrew bottle is TCG-only;
-  `tests/ram-test.sh` does this detection). Note that an arm64 Mac could
-  also skip qemu entirely with a native arm64 front-end build — not
-  implemented.
+  10.2 running under Darling** (`tests/darling-test.sh`).
+- **macOS front-end**: `./build.sh macos` cross-builds the front-end with
+  zig as a **universal2** (x86_64 + arm64) Mach-O inside a `.clap`
+  bundle (`Contents/MacOS` binary + `Contents/Info.plist`). With a
+  runtime dir configured it launches qemu-system-aarch64 itself with
+  the RAM-backed transport (`-machine virt,accel=hvf:tcg,memory-backend=mem`
+  — HVF on Apple Silicon when the qemu build has it, TCG otherwise).
+  Proven **full stack under Darling** (`tests/darling-frontend-test.sh`):
+  install.command provisions the per-user layout, the installed bundle
+  loads from its bundle path, and params/audio/state all pass through
+  the bridged plug-in. Wrappers install into
+  `~/Library/Audio/Plug-Ins/CLAP` as bundles; the runtime lives in
+  `~/Library/Application Support/ClapARMBridge`.
 - `cab-manager`: browse the Open MPC catalog and install aarch64 plug-ins
-  into `~/.clap` on Linux or `%LOCALAPPDATA%\Programs\Common\CLAP` on
-  Windows, yabridgectl-style (below).
+  into `~/.clap` on Linux, `%LOCALAPPDATA%\Programs\Common\CLAP` on
+  Windows or `~/Library/Audio/Plug-Ins/CLAP` on macOS (as .clap bundles),
+  yabridgectl-style (below).
 
 ### clap-validator results (current upstream source)
 
@@ -125,8 +130,13 @@ Requires: a C++ compiler, an aarch64 cross compiler with its libc, and
 ./build.sh validate # clap-validator over the built/installed plug-ins
 ./build.sh manager # build the cab-manager CLI
 ./build.sh windows # cross-build the Windows front-end + harness (MinGW)
+./build.sh macos   # cross-build the macOS front-end bundle (zig, universal2)
 ./build.sh wintest # run the Windows transport test under Wine
 ```
+
+`./build.sh macos` needs **zig** and **llvm-lipo** (override: `ZIG`,
+`LIPO`); it produces `build/macos/clap-arm64-bridge.clap` (universal2
+bundle) and a universal2 `clap_host_test` for smoke tests.
 
 The podman build also exports the container's aarch64 sysroot to
 `build/aarch64-sysroot/`, trimmed to the runtime set (ELF loader +
@@ -159,6 +169,13 @@ they were built with, on any host with qemu-user.
 - `tests/darling-test.sh [GUEST_IMAGE_DIR]` — the RAM-backed suite with
   the guest on **macOS qemu inside Darling** (see the script header for
   the prerequisites); the host side runs natively on Linux.
+- `tests/darling-frontend-test.sh` — the **macOS front-end full stack**
+  under Darling: install.command provisions the per-user layout, the
+  installed universal2 bundle loads from its bundle path, and the
+  front-end launches qemu and drives the plug-in (params, audio, state).
+- `python3 tests/cab-manager-mac-test.py` — the cab-manager macOS layout
+  and install branches (bundle wrappers, sidecars, runtime provisioning)
+  under a temp root.
 - `./build.sh wintest GUEST_IMAGE_DIR` — the same suite through the **Win32
   transport under Wine**: the MinGW `win-test.exe` maps the backing file with
   `CreateFileMapping`, launches the guest via `CreateProcess` and spins on
@@ -232,6 +249,27 @@ guest image, cab-manager and an `install.bat`. On the Windows machine:
 3. Rescan the DAW's plug-in list. The first load boots the guest (a few
    seconds); each plug-in instance runs its own VM, and the guest mounts
    the installed plug-ins read-only over 9p at `/plugins`.
+
+### macOS
+
+`packaging/build-macos-pkg.sh [QEMU_MAC_DIR]` produces
+`dist/clap-arm64-bridge-<ver>-macos.tar.gz` (plus a `.dmg` when run on a
+Mac): the universal2 front-end bundle, the guest image, cab-manager and
+an `install.command`. On the Mac:
+
+1. Extract and run `install.command` — provisions
+   `~/Library/Application Support/ClapARMBridge` (runtime + cab-manager;
+   qemu from the payload, `QEMU_MAC_DIR`, or Homebrew — `brew install
+   qemu` otherwise). `QEMU_MAC_DIR` must hold a self-contained qemu: a
+   Homebrew bottle references its Cellar dylibs by absolute path, so a
+   copied bottle qemu launches only on Macs with Homebrew at the same
+   prefix.
+2. `"$HOME/Library/Application Support/ClapARMBridge/cab-manager"
+   install <plugin-id>` (quote the path — it contains a space) —
+   installs per-plug-in wrapper **bundles** + sidecars into
+   `~/Library/Audio/Plug-Ins/CLAP`.
+3. Rescan the DAW's plug-in list. Unsigned build: Gatekeeper may warn
+   on first load (right-click > Open).
 
 ### Easy path: cab-manager (one CLI for catalog + installs)
 
@@ -334,8 +372,17 @@ image**, so every package gets that distro's glibc baseline:
 | `dist/*.rpm` | Rocky Linux 8 | 2.28 — EL8/EL9, Fedora, recent openSUSE | `sudo dnf install dist/*.rpm` |
 | `dist/*.deb` | Debian bookworm | 2.36 | `sudo apt install ./dist/*.deb` |
 | `dist/*-linux-x86_64.tar.gz` | bookworm | 2.36 | extract, then `./install.sh [PREFIX]` (default `~/.local`) |
+| `dist/*-macos.tar.gz` (+ `.dmg` on a Mac) | this host (zig) | n/a (Mach-O) | extract, run `install.command` |
 
-All three carry the same payload: the CLAP front-end, `bridge_aarch64`, the
+The macOS package is built by `packaging/build-macos-pkg.sh [QEMU_MAC_DIR]`
+(needs `./build.sh macos` + the guest image): payload tar.gz everywhere,
+plus a compressed `.dmg` via `hdiutil` when the script runs on macOS (no
+maintained HFS+ writer exists on Linux). `install.command` provisions
+`~/Library/Application Support/ClapARMBridge` per user; wrappers install
+into `~/Library/Audio/Plug-Ins/CLAP` as `.clap` bundles. qemu comes from
+the payload, `QEMU_MAC_DIR`, or Homebrew on the target Mac.
+
+The three Linux packages carry the same payload: the CLAP front-end, `bridge_aarch64`, the
 aarch64 sysroot (trimmed), `cab-manager`, man pages (`cab-manager(1)`,
 `clap-arm64-bridge(7)`) and the README/LICENSE. Requirements: `qemu-user`
 (qemu-aarch64) and python3 (3.6+ — cab-manager is compatible with EL8's
@@ -357,11 +404,16 @@ builds it and uploads it as an artifact.
 
 ## Known limitations
 
-- **The RAM-backed transport is host-side POSIX only so far** — the Win32
-  `BridgeInstance` rejects it (Windows uses ivshmem). The macOS CLAP
-  front-end itself is not written yet; the transport is proven end to end
-  (`tests/ram-test.sh`, `tests/darling-test.sh`), wiring it into
-  `clap_entry.cpp` for Darwin is the remaining step.
+- **The RAM-backed transport is not implemented on Windows** — the Win32
+  `BridgeInstance` rejects it (Windows uses ivshmem). macOS uses it.
+- **macOS: unsigned build, DMG needs a Mac.** The package script emits a
+  tar.gz + install.command everywhere; a compressed .dmg is produced only
+  when the script runs on macOS (hdiutil) — no maintained HFS+ writer
+  exists on Linux (libdmg-hfsplus segfaults on x86_64, Debian's hp*
+  tools cannot read modern volumes, Darling's hdiutil is an
+  attach/detach-only stub). Gatekeeper warns on first load of
+  the unsigned bundle (right-click > Open). Also one VM per plug-in
+  instance on macOS, like Windows.
 - **Windows needs a patched QEMU build — the main open risk.** Verified
   against qemu master: `memory-backend-file` is compiled only for POSIX
   hosts (`system/physmem.c`), so stock Windows builds (e.g.
@@ -376,7 +428,9 @@ builds it and uploads it as an artifact.
   its own qemu-system-aarch64 guest (~512 MB, a few seconds on first
   load). A shared multi-instance VM (slot-based shared region) is
   designed-for but not implemented. Testing on real Windows hardware
-  is still pending.
+  is still pending. A crashed DAW also leaves its guest VMs running
+  (no parent-death mechanism on Windows yet; macOS uses qemu's
+  `-run-with exit-with-parent=on`, which needs qemu >= 7.2).
 - **No GUI extension** — the DAW's generic parameter UI is used.
 - **One audio port** per direction, up to 8 channels, 32-bit float audio only
   (no `data64`). Activation is **refused** for blocks over 16384 frames
@@ -417,6 +471,8 @@ tests/real-plugins.sh      real Open MPC plug-in tests (installs via cab-manager
 tests/vm-test.sh           system-VM test (qemu-system + ivshmem + 9p share)
 tests/ram-test.sh          RAM-backed transport test (guest RAM + cab_shm.ko)
 tests/darling-test.sh      RAM-backed test through macOS qemu under Darling
+tests/darling-frontend-test.sh  macOS front-end full-stack test under Darling
+tests/cab-manager-mac-test.py   cab-manager macOS layout/install test
 tests/win-test.sh          Win32 transport test under Wine (MinGW harness)
 tests/validate.sh          clap-validator runner
 tools/cab_manager.py       the catalog + install CLI (built into build/cab-manager)
@@ -427,11 +483,12 @@ tools/guest/Makefile       kbuild makefile for cab_shm.ko
 tools/darling/stubs.c      Darling dyld stub for the macOS qemu bottle
 packaging/                 RPM/DEB/tarball packaging, man pages, install.sh
 packaging/build-windows-zip.sh + packaging/windows/   Windows zip + install.bat
+packaging/build-macos-pkg.sh + packaging/macos/       macOS payload + install.command
 .github/workflows/ci.yml   CI: build + test + real (bookworm) and the Windows
                            job (MinGW build, Wine transport test, zip)
 Containerfile              Debian bookworm build image (podman)
-build.sh                   local / podman / manager / windows / wintest /
-                           test / real / validate
+build.sh                   local / podman / manager / windows / macos /
+                           wintest / test / real / validate
 vendor/clap/               vendored CLAP headers (MIT, see vendor/VENDORED.md)
 ```
 
