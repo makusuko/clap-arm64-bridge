@@ -1,0 +1,91 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later
+ * clap-arm64-bridge -- run aarch64 VST2 plug-ins on a foreign-arch host. */
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace cab {
+
+struct BridgeInfo {
+    int32_t numParams = 0;
+    int32_t numInputs = 0;
+    int32_t numOutputs = 0;
+    int32_t uniqueId = 0;
+    int32_t numPrograms = 0;
+    int32_t initialDelay = 0;
+    std::string name;
+};
+
+struct MidiEvent {
+    int32_t deltaFrames;
+    uint8_t data[4];
+};
+
+/* One aarch64 VST2 plug-in running in a qemu-user bridge process,
+ * driven over the shared-memory protocol in bridge_protocol.h.
+ * All methods take the instance lock, so the audio thread and the
+ * main thread may call them concurrently (a command round trip is
+ * serialized; a lock-free multi-queue protocol is future work). */
+class BridgeInstance {
+public:
+    /* qemu: the qemu-aarch64 binary; sysroot: the aarch64 library
+     * prefix passed as qemu's -L; bridgeBin: the aarch64 bridge
+     * executable. */
+    BridgeInstance(const std::string& qemu, const std::string& sysroot, const std::string& bridgeBin);
+    ~BridgeInstance();
+
+    BridgeInstance(const BridgeInstance&) = delete;
+    BridgeInstance& operator=(const BridgeInstance&) = delete;
+
+    bool isOpen() const;
+    bool open(const std::string& pluginPath, BridgeInfo& info);
+    /* All returns false when the command failed or the bridge died. */
+    bool setRateAndBlock(float sampleRate, int32_t maxBlockSize);
+    bool setMains(bool on);
+    /* inputs/outputs: channel pointer arrays with at least
+     * info.numInputs / info.numOutputs entries; null entries are
+     * treated as silence / discarded. songSeconds: host song position
+     * in seconds (negative values are valid), NaN when the host sends
+     * no seconds timeline. ppqValid: false when the host sends no beats
+     * timeline (the bridge then extrapolates the position and marks it
+     * invalid). On a dead bridge the output buffers are still zeroed. */
+    void process(const float* const* inputs, float* const* outputs, int32_t frames,
+                 const MidiEvent* events, int32_t numEvents,
+                 bool playing, double ppqPos, bool ppqValid, double tempo,
+                 double songSeconds);
+    float getParam(int32_t index);
+    /* Returns false when the command failed or the bridge died. */
+    bool setParam(int32_t index, float value);
+    /* which: 0 name, 1 label, 2 display */
+    std::string paramText(int32_t index, int which);
+    /* Atomic display-text probe (one command): sets value, reads the
+     * display text and the read-back value, restores the old value.
+     * actualOut receives the value the plug-in actually holds. */
+    std::string probeParamText(int32_t index, float value, float* actualOut);
+    /* Atomic text parse (one command): effString2Parameter + read-back +
+     * restore. Returns the plug-in's raw return; parsedOut/displayOut
+     * receive the value and display text after the parse. */
+    int32_t probeParamParse(int32_t index, const std::string& text,
+                            float* parsedOut, std::string* displayOut);
+    /* 0 = chunk retrieved, 1 = the plug-in has no chunk (parameter
+     * fallback allowed), -1 = bridge failure or a chunk too large for
+     * the shared block (the save must fail, not fall back). */
+    int getState(std::vector<uint8_t>& out);
+    bool setState(const uint8_t* data, size_t size, int32_t chunkIndex = 0);
+    std::string programName(int32_t index);
+    bool setProgram(int32_t index);
+    int32_t currentProgram();
+    int32_t latency();
+    int32_t tailSize();
+    /* effString2Parameter via probeParamParse (atomic variant). */
+    void close();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace cab

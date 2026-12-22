@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# clap-arm64-bridge -- run aarch64 VST2 plug-ins on a foreign-arch host.
+#
+# Usage:
+#   ./build.sh          auto: inside podman (Debian bookworm) when the local
+#                       aarch64 sysroot is missing, else locally
+#   ./build.sh local    build with the machine's own compilers
+#   ./build.sh podman   build inside a debian:bookworm podman container
+#   ./build.sh test     run the end-to-end tests (after a build)
+#   ./build.sh validate run clap-validator when available
+set -euo pipefail
+cd "$(dirname "$0")"
+
+CXX="${CXX:-g++}"
+CC="${CC:-gcc}"
+AARCH64_CC="${AARCH64_CC:-aarch64-linux-gnu-gcc}"
+QEMU="${CAB_QEMU:-qemu-aarch64}"
+# The aarch64 library prefix qemu-user runs the bridge against. Prefer the
+# sysroot exported from the build container (build/aarch64-sysroot), so the
+# tests run the same libraries the binaries were built against.
+if [ -z "${CAB_SYSROOT:-}" ]; then
+    if [ -e "$PWD/build/aarch64-sysroot/lib/ld-linux-aarch64.so.1" ]; then
+        SYSROOT="$PWD/build/aarch64-sysroot"
+    else
+        SYSROOT=/usr/aarch64-linux-gnu
+    fi
+else
+    SYSROOT="$CAB_SYSROOT"
+fi
+
+build_local() {
+    mkdir -p build/aarch64 build/x86_64
+    echo "== aarch64 side (runs under qemu-user) =="
+    "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -o build/aarch64/bridge_aarch64 src/bridge/bridge_main.c -ldl
+    "$AARCH64_CC" -O2 -Wall -Wextra -fPIC -shared -Iinclude -o build/aarch64/test_gain.so tests/test_plugin.c
+    "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -o build/aarch64/layout_dump tests/layout_dump.c
+    echo "== x86_64 side (native) =="
+    "$CC" -O2 -Wall -Wextra -fPIC -shared -Iinclude -o build/x86_64/test_gain.so tests/test_plugin.c
+    "$CC" -O2 -Wall -Wextra -Iinclude -o build/x86_64/layout_dump tests/layout_dump.c
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Iinclude -Isrc/host \
+        -o build/x86_64/test_host tests/test_host.cpp src/host/bridge_instance.cpp -ldl
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -fPIC -shared -Iinclude -Isrc/host -Ivendor/clap/include \
+        -o build/x86_64/clap-arm64-bridge.clap src/host/clap_entry.cpp src/host/bridge_instance.cpp -ldl -lpthread
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
+        -o build/x86_64/clap_host_test tests/clap_host_test.cpp -ldl
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
+        -o build/x86_64/state_tool tests/state_tool.cpp -ldl
+    # The .clap looks for bridge_aarch64 next to itself by default.
+    cp build/aarch64/bridge_aarch64 build/x86_64/bridge_aarch64
+    echo "== protocol layout check (x86_64 vs aarch64) =="
+    ./build/x86_64/layout_dump > build/layout_x86_64.txt
+    "$QEMU" -L "$SYSROOT" ./build/aarch64/layout_dump > build/layout_aarch64.txt
+    diff build/layout_x86_64.txt build/layout_aarch64.txt \
+        && echo "layout identical on both architectures"
+}
+
+run_tests() {
+    export CAB_QEMU="$QEMU" CAB_SYSROOT="$SYSROOT"
+    export CAB_PLUGIN="$PWD/build/aarch64/test_gain.so"
+    export CAB_BRIDGE="$PWD/build/aarch64/bridge_aarch64"
+    echo "== bridge end-to-end test =="
+    ./build/x86_64/test_host "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/test_gain.so" "$PWD/build/x86_64/test_gain.so"
+    echo "== CLAP front-end test =="
+    ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap
+    echo "== state transfer round trip =="
+    ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
+}
+
+build_podman() {
+    podman build -t localhost/clap-arm64-bridge-build -f Containerfile .
+    podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build ./build.sh local
+    # Export the aarch64 sysroot so ./build.sh test can run the bridged
+    # binaries on the host against the same libraries they were built with.
+    podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build \
+        bash -c 'rm -rf build/aarch64-sysroot && cp -r /usr/aarch64-linux-gnu build/aarch64-sysroot'
+}
+
+case "${1:-auto}" in
+    local)  build_local ;;
+    podman) build_podman ;;
+    test)   run_tests ;;
+    validate)
+        [ -x build/x86_64/clap-arm64-bridge.clap ] || build_local
+        tests/validate.sh "${@:2}"
+        ;;
+    auto)
+        if [ -e "$SYSROOT/lib/ld-linux-aarch64.so.1" ] && command -v "$AARCH64_CC" >/dev/null; then
+            build_local
+        elif command -v podman >/dev/null; then
+            build_podman
+        else
+            build_local
+        fi
+        ;;
+    *)
+        echo "usage: $0 [local|podman|test|validate|auto]" >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Build and test clap-arm64-bridge in the same Debian bookworm environment
+# as the project Containerfile: aarch64 cross toolchain + qemu-user.
+name: ci
+on: [push, pull_request]
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            g++ gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            qemu-user python3 ca-certificates
+      - name: Build
+        run: ./build.sh local
+      - name: End-to-end tests (test plug-in)
+        run: ./build.sh test
+      - name: Build cab-manager
+        run: ./build.sh manager
+      - name: Real Open MPC plug-in tests (network; cached in build/real-root)
+        run: ./build.sh real
+      - name: clap-validator (skips cleanly when not installed)
+        run: ./build.sh validate
