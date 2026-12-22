@@ -12,4 +12,8 @@ RUN apt-get update \
       gcc-aarch64-linux-gnu \
       libc6-dev-arm64-cross \
       qemu-user \
+      cpio \
+      curl \
+      ca-certificates \
+      xz-utils \
  && rm -rf /var/lib/apt/lists/*

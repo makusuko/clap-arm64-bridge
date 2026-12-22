@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -32,6 +34,7 @@ static void check(bool ok, const char* msg)
     if (!ok) failures++;
 }
 
+#ifndef _WIN32
 /* The same test plug-in loaded in-process, as the reference. */
 struct DirectPlugin {
     void* lib = nullptr;
@@ -69,6 +72,7 @@ struct DirectPlugin {
         if (lib) dlclose(lib);
     }
 };
+#endif
 
 int main(int argc, char** argv)
 {
@@ -77,12 +81,16 @@ int main(int argc, char** argv)
         return 2;
     }
 
-    /* argv[5] is the native reference plug-in, argv[6] the optional
-     * polling-transport shared file (see the header comment). */
+    /* argv[5] is the native reference plug-in (POSIX only), argv[6] the
+     * optional polling-transport shared file (see the header comment). */
+#ifndef _WIN32
     const char* refPlugin = nullptr;
+#endif
     const char* shmPath = nullptr;
     if (argc >= 6) {
+#ifndef _WIN32
         refPlugin = argv[5];
+#endif
         if (argc >= 7)
             shmPath = argv[6];
     }
@@ -101,8 +109,10 @@ int main(int argc, char** argv)
                 break;
             pos = next + 1;
         }
+#ifndef _WIN32
         if (!launchCmd.empty())
             refPlugin = nullptr;
+#endif
     }
     cab::BridgeInstance bridge(argv[1], argv[2], argv[3], shmPath ? shmPath : "", launchCmd);
     cab::BridgeInfo info;
@@ -144,6 +154,7 @@ int main(int argc, char** argv)
     check(bridge.setState(state.data(), state.size()), "setState accepted");
     check(std::fabs(bridge.getParam(0) - 0.5f) < 1e-6f, "state restore brings the parameter back");
 
+#ifndef _WIN32
     if (refPlugin) {
         DirectPlugin ref;
         check(ref.load(refPlugin), "native reference plug-in loads");
@@ -159,6 +170,7 @@ int main(int argc, char** argv)
             check(same, "bridged output matches the native build bit for bit");
         }
     }
+#endif
 
     bridge.setMains(false);
     bridge.close();

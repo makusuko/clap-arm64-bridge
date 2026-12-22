@@ -7,6 +7,8 @@
 #                       aarch64 sysroot is missing, else locally
 #   ./build.sh local    build with the machine's own compilers
 #   ./build.sh podman   build inside a debian:bookworm podman container
+#   ./build.sh windows  cross-build the Windows front-end + test harness (MinGW)
+#   ./build.sh wintest  run the Windows transport test under Wine (after windows)
 #   ./build.sh test     run the end-to-end tests (after a build)
 #   ./build.sh real     test with real Open MPC plug-ins (network, cached)
 #   ./build.sh validate run clap-validator when available
@@ -87,6 +89,36 @@ build_manager() {
     echo "built build/cab-manager (single-file CLI: search / info / install / update / list / remove)"
 }
 
+# MinGW cross-build of the Windows side: the front-end (a plain DLL named
+# .clap, the CLAP convention on Windows) and the win-test harness. Static
+# libgcc/libstdc++ so nothing but Windows system DLLs is needed at runtime.
+build_windows() {
+    local mx="x86_64-w64-mingw32-g++"
+    command -v "$mx" >/dev/null || { echo "windows: $mx (MinGW) not found" >&2; exit 1; }
+    mkdir -p build/windows
+    echo "== windows side (MinGW cross-build) =="
+    "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ \
+        -Iinclude -Isrc/host -Ivendor/clap/include -shared \
+        -o build/windows/clap-arm64-bridge.clap \
+        src/host/clap_entry.cpp src/host/bridge_instance.cpp
+    "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ \
+        -Iinclude -Isrc/host \
+        -o build/windows/win-test.exe tests/test_host.cpp src/host/bridge_instance.cpp
+    x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Iinclude \
+        -o build/windows/layout_dump.exe tests/layout_dump.c
+    # The protocol struct must lay out identically on Windows too; run the
+    # MinGW layout dump under Wine and diff against the native one.
+    if command -v wine >/dev/null && [ -f build/layout_x86_64.txt ]; then
+        wine ./build/windows/layout_dump.exe 2>/dev/null | tr -d '\r' > build/layout_windows.txt
+        [ -s build/layout_windows.txt ] \
+            || { echo "windows: layout dump under wine produced no output" >&2; exit 1; }
+        diff build/layout_x86_64.txt build/layout_windows.txt \
+            && echo "layout identical on Windows (MinGW)"
+    else
+        echo "windows: layout diff skipped (needs wine and a prior ./build.sh local)"
+    fi
+}
+
 # The exported sysroot is a runtime prefix (qemu-user -L, guest images,
 # packages), not a build toolchain: keep the ELF loader and the
 # versioned shared libraries, drop headers, user-space binaries,
@@ -124,6 +156,8 @@ case "${1:-auto}" in
     local)  build_local ;;
     podman) build_podman ;;
     manager) build_manager ;;
+    windows) build_windows ;;
+    wintest) tests/win-test.sh "${@:2}" ;;
     test)   run_tests ;;
     real)   tests/real-plugins.sh "${@:2}" ;;
     validate)
@@ -140,7 +174,7 @@ case "${1:-auto}" in
         fi
         ;;
     *)
-        echo "usage: $0 [local|podman|manager|test|real|validate|auto]" >&2
+        echo "usage: $0 [local|podman|manager|windows|wintest|test|real|validate|auto]" >&2
         exit 2
         ;;
 esac
