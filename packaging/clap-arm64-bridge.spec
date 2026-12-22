@@ -1,0 +1,54 @@
+Name:           clap-arm64-bridge
+Version:        0.5.0
+Release:        1%{?dist}
+Summary:        Run aarch64 VST2 plug-ins on x86_64 Linux hosts (qemu-user bridge)
+License:        LGPLv3+
+BuildArch:      x86_64
+Requires:       python3
+Requires:       (qemu-user or qemu-linux-user or qemu-user-static)
+
+# The bundled aarch64 sysroot and bridge_aarch64 are a private qemu-user
+# runtime, not system libraries: keep rpm's automatic dependency generator
+# away from them (their sonames would be unsatisfiable or wrongly provided).
+# The x86_64 front-end .clap keeps its automatic dependencies.
+%global __provides_exclude_from ^/usr/lib/clap-arm64-bridge/(sysroot/.*|bridge_aarch64)$
+%global __requires_exclude_from ^/usr/lib/clap-arm64-bridge/(sysroot/.*|bridge_aarch64)$
+
+%description
+clap-arm64-bridge hosts one aarch64 VST2 plug-in (e.g. Open MPC plug-ins
+for Akai MPC OS standalones) inside CLAP-capable DAWs on x86_64 Linux.
+A native CLAP front-end talks over shared memory to the real plug-in
+running in a qemu-user process. cab-manager installs plug-ins from the
+Open MPC catalog into ~/.clap.
+
+Built on EL8 (glibc 2.28 baseline) for wide compatibility.
+
+# Payload is staged by packaging/build-packages.sh, which mounts the repo
+# at /src and the staged tree at /src/dist/stage-rpm inside the build
+# container. The x86_64 front-end is compiled there against EL8 glibc.
+
+%prep
+:
+
+%build
+:
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}
+cp -a /src/dist/stage-rpm/. %{buildroot}/
+
+%files
+/usr/lib/clap-arm64-bridge/
+/usr/bin/cab-manager
+/usr/share/man/man1/cab-manager.1.gz
+/usr/share/man/man7/clap-arm64-bridge.7.gz
+/usr/share/doc/clap-arm64-bridge/
+
+%changelog
+* Tue Dec 22 2026 Markus Sunela <markus.sunela@iki.fi> - 0.5.0-1
+- 0.5.0: auto-provisioned runtime on first install, plug-in source tracking
+  in cab-manager list, available command, atomic text-conversion probes,
+  state fallback for chunk-less plug-ins
+* Tue Dec 22 2026 Markus Sunela <markus.sunela@iki.fi> - 0.1.0-1
+- Initial package
