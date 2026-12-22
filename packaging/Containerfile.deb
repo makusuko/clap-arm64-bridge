@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# DEB build environment: Debian bookworm (glibc 2.36 baseline). The repo
+# is mounted at /src at run time; dpkg-deb is part of the base image.
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends g++ \
+ && rm -rf /var/lib/apt/lists/*

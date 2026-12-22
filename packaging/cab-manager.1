@@ -1,0 +1,96 @@
+.\" SPDX-License-Identifier: LGPL-3.0-or-later
+.TH CAB-MANAGER 1 "2026-12-22" "clap-arm64-bridge 0.5.0" "User Commands"
+.SH NAME
+cab-manager \- browse the Open MPC catalog and install aarch64 plug-ins into ~/.clap
+.SH SYNOPSIS
+.B cab-manager
+[--root DIR] [--catalog URL] [--refresh] COMMAND [ARGS]
+.SH DESCRIPTION
+.B cab-manager
+installs aarch64 (ARM64) Linux VST2 plug-ins from the Open MPC catalog
+(https://open-mpc.github.io) into
+.I ~/.clap
+as clap-arm64-bridge front-ends. Each installed plug-in gets its own
+.I <name>.clap
+plus a
+.I <name>.clap.conf
+sidecar; the CLAP plug-in id carries the plug-in's real VST2 uid so host
+and MPC identities match and projects transfer. The plug-in audio runs in
+a qemu-user process (see clap-arm64-bridge(7)).
+.PP
+The per-user runtime (bridge, sysroot, front-end) is installed automatically
+on the first install/update, from the packaged location
+.IR /usr/lib/clap-arm64-bridge ,
+a prefix install, or a project build dir;
+.B cab-manager runtime
+refreshes it manually (e.g. after a package upgrade) and refreshes installed
+front-ends whose protocol may have changed.
+.SH COMMANDS
+.TP
+.B available [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N]
+List all plug-ins available in the catalog (N = 0 lists all).
+ARCH filters to plug-ins with a build for that architecture (e.g. aarch64
+— what the bridge can run on an x86_64 host).
+.TP
+.B search [QUERY] [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N]
+Search the catalog (N = 0 lists all; ARCH filters as above).
+.TP
+.B info PLUGIN
+Show a plug-in and its versions.
+.TP
+.B runtime [--from DIR]
+Install the bridge, aarch64 sysroot and CLAP front-end into the data dir.
+DIR defaults to CAB_RUNTIME_SRC, /usr/lib/clap-arm64-bridge (packaged
+install) or the project build directory.
+.TP
+.B install PLUGIN... [--version V] [--beta] [--force]
+Download and install into ~/.clap. Installs missing dependencies.
+.TP
+.B update [PLUGIN...] [--beta] [--force]
+Update installed plug-ins to the newest stable aarch64 build.
+.TP
+.B list [--offline]
+List installed plug-ins with their source (openmpc catalog, local file, or
+manual — front-ends in ~/.clap that cab-manager did not install) and
+available updates.
+.TP
+.B remove PLUGIN...
+Remove installed plug-ins.
+.TP
+.B path
+Print the directories used.
+.SH OPTIONS
+.TP
+.B --root DIR
+Relocate ~/.clap and the data/cache dirs (testing).
+.TP
+.B --catalog URL
+Catalog URL (default https://open-mpc.github.io/catalog.json, or
+CAB_CATALOG).
+.TP
+.B --refresh
+Refetch the catalog.
+.SH FILES
+.TP
+.I ~/.clap/
+DAW CLAP folder; installed front-ends and sidecars.
+.TP
+.I ~/.local/share/clap-arm64-bridge/
+Runtime (bridge_aarch64, sysroot, front-end), plug-in folders, registry.
+.TP
+.I ~/.cache/clap-arm64-bridge/
+Catalog and download cache.
+.SH ENVIRONMENT
+.TP
+.B CAB_CATALOG, CAB_RUNTIME_SRC, CAB_QEMU, CAB_SYSROOT, CAB_PLUGIN, CAB_BRIDGE, CAB_UID, CAB_ID, CAB_NAME
+Overrides for catalog URL, runtime source and front-end configuration.
+.SH EXAMPLES
+.nf
+cab-manager runtime
+cab-manager search 606
+cab-manager install tr-6w6
+cab-manager update
+cab-manager list
+.fi
+.SH SEE ALSO
+.BR clap-arm64-bridge (7)
