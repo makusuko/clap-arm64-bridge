@@ -1,8 +1,8 @@
 # clap-arm64-bridge
 
 Run **aarch64 (ARM64) Linux VST2 plug-ins — such as the Open MPC plug-ins
-built for Akai MPC OS standalones — on an x86_64 Linux host**, inside any
-CLAP-capable DAW (Bitwig, Reaper, Ardour, …) or CLAP host, the way
+built for Akai MPC OS standalones — on an x86_64 Linux or Windows host**,
+inside any CLAP-capable DAW (Bitwig, Reaper, Ardour, …) or CLAP host, the way
 [yabridge](https://github.com/robbert-vdh/yabridge) runs Windows VSTs under
 Wine: a native plug-in on the host side, the real plug-in in a separate
 process, audio and control over shared memory.
@@ -31,8 +31,12 @@ Futexes cannot cross that boundary, so both sides **poll** the sequence words
 (`bridge_aarch64 --map PATH` on the guest, the polling transport in
 `BridgeInstance` on the host). The BAR maps as device memory on arm64, so the
 guest bounces bulk data through normal-memory buffers. The protocol struct is
-identical; only the transport differs. `tests/vm-test.sh` proves this path end
-to end on Linux before any Windows code exists.
+identical; only the transport differs. On Windows the front-end is a MinGW
+DLL: it creates the backing file in the temp dir, pre-sizes it to the ivshmem
+region, and launches `qemu-system-aarch64.exe` itself with `CreateProcess` —
+no server, no manual steps. `tests/vm-test.sh` proves the transport on Linux,
+`tests/win-test.sh` proves the Win32 host side (file mapping + CreateProcess +
+spin) end to end under Wine.
 
 ## Status
 
@@ -58,10 +62,17 @@ Working end to end (see `./build.sh test`), validated with the official
   `clap_host_params.rescan`) when values change, per the CLAP contract.
 - Verified against a test VST2 gain plug-in built for both architectures:
   the bridged aarch64 output matches the native x86_64 output **bit for bit**.
-- The protocol struct layout is verified identical on x86_64 and aarch64 at
-  build time (`tests/layout_dump.c`, diffed by `build.sh`).
+- The protocol struct layout is verified identical on x86_64, aarch64 **and
+  Windows (MinGW)** at build time (`tests/layout_dump.c`, diffed by
+  `build.sh`; the MinGW dump runs under Wine).
+- **Windows host side**: the front-end cross-builds with MinGW
+  (`./build.sh windows`) and runs the system-VM transport natively —
+  `CreateFileMapping` for the shared block, `CreateProcess` for
+  qemu-system-aarch64, spin-wait on the reply word. Proven end to end under
+  Wine (`./build.sh wintest`): open, params, audio and state all pass.
 - `cab-manager`: browse the Open MPC catalog and install aarch64 plug-ins
-  into `~/.clap`, yabridgectl-style (below).
+  into `~/.clap` on Linux or `%LOCALAPPDATA%\Programs\Common\CLAP` on
+  Windows, yabridgectl-style (below).
 
 ### clap-validator results (current upstream source)
 
@@ -97,6 +108,8 @@ Requires: a C++ compiler, an aarch64 cross compiler with its libc, and
 ./build.sh real    # tests with real Open MPC plug-ins (network; cached)
 ./build.sh validate # clap-validator over the built/installed plug-ins
 ./build.sh manager # build the cab-manager CLI
+./build.sh windows # cross-build the Windows front-end + harness (MinGW)
+./build.sh wintest # run the Windows transport test under Wine
 ```
 
 The podman build also exports the container's aarch64 sysroot to
@@ -113,10 +126,23 @@ they were built with, on any host with qemu-user.
   state round trip. Everything must print `RESULT: ALL PASS`.
 - `tests/vm-test.sh GUEST_IMAGE_DIR` — the system-VM path: boots an aarch64
   guest under qemu-system-aarch64 with an ivshmem shared region and runs the
-  same bridge test suite through the polling transport. The guest image
-  (kernel + initramfs with the bridge, a plug-in and the trimmed runtime
-  libraries) is built outside the repo; the directory needs `vmlinuz`,
-  `initramfs.cpio.gz` and `size.txt` (power-of-two region size).
+  same bridge test suite through the polling transport. The test plug-in
+  reaches the guest through the same read-only 9p share (`/plugins`) the
+  Windows front-end uses for installed plug-ins. Build the image with
+  `tools/build-guest-image.sh [OUTDIR]` (default `build/guest-image/`;
+  downloads the Debian arm64 kernel, cross-compiles `tools/guest/init.c`,
+  packs the bridge, runtime libs and the 9p module chain); the directory
+  needs `vmlinuz`, `initramfs.cpio.gz` and `size.txt` (power-of-two region
+  size).
+- `./build.sh wintest GUEST_IMAGE_DIR` — the same suite through the **Win32
+  transport under Wine**: the MinGW `win-test.exe` maps the backing file with
+  `CreateFileMapping`, launches the guest via `CreateProcess` and spins on
+  the reply word. Wine cannot `CreateProcess` a Unix ELF and gives script
+  children a non-waitable handle, so the test launches through two tiny
+  harness helpers (a stay-alive PE launcher + a `Z:\`→Unix path-translating
+  script); on real Windows the front-end launches qemu-system-aarch64.exe
+  directly. Uses a dedicated `WINEPREFIX` (default
+  `~/.cache/cab-wineprefix`, override with `CAB_WINEPREFIX`).
 - `./build.sh real [plugin-id ...]` — installs real Open MPC aarch64
   plug-ins **through cab-manager itself** into `build/real-root/` (downloads
   cached there; default set `poli-shhhhh` + `sinwarp`, override with
@@ -156,8 +182,31 @@ Artifacts:
 | `build/x86_64/clap-arm64-bridge.clap` | the CLAP front-end (load this in the DAW) |
 | `build/x86_64/bridge_aarch64` | the aarch64 bridge process (keep next to the .clap) |
 | `build/aarch64/test_gain.so` | the aarch64 test plug-in |
+| `build/windows/clap-arm64-bridge.clap` | the Windows front-end (MinGW DLL) |
+| `build/windows/win-test.exe` | the Windows transport test harness |
 
 ## Use
+
+### Windows
+
+`packaging/build-windows-zip.sh [QEMU_WIN_DIR]` produces
+`dist/clap-arm64-bridge-<ver>-win-x86_64.zip`: the MinGW front-end, the
+guest image, cab-manager and an `install.bat`. On the Windows machine:
+
+1. Run `install.bat` — provisions `%LOCALAPPDATA%\ClapARMBridge\runtime`
+   (front-end, guest kernel + initramfs, qemu when bundled via
+   `QEMU_WIN_DIR`; otherwise copy `qemu-system-aarch64.exe` + its DLLs
+   from a *patched* Windows qemu build into that runtime dir — stock
+   builds such as qemu.weilnetz.de/w64 lack the required features, see
+   Known limitations).
+2. `cab-manager.bat install <plugin-id>` — installs per-plug-in
+   front-ends + sidecars into `%LOCALAPPDATA%\Programs\Common\CLAP`
+   (needs Python 3 with the py launcher). All cab-manager commands work
+   on Windows; everything per-user lives under
+   `%LOCALAPPDATA%\ClapARMBridge` (runtime, plugins, cache, registry).
+3. Rescan the DAW's plug-in list. The first load boots the guest (a few
+   seconds); each plug-in instance runs its own VM, and the guest mounts
+   the installed plug-ins read-only over 9p at `/plugins`.
 
 ### Easy path: cab-manager (one CLI for catalog + installs)
 
@@ -276,12 +325,28 @@ systems keep them. The RPM excludes the bundled aarch64 sysroot from
 rpm's automatic dependency generator — it is a private qemu runtime, not
 system libraries.
 
+**Windows**: `packaging/build-windows-zip.sh [QEMU_WIN_DIR]` builds
+`dist/*-win-x86_64.zip` (front-end + guest image + cab-manager +
+`install.bat`; see [Use → Windows](#windows)). The CI `windows` job
+builds it and uploads it as an artifact.
+
 ## Known limitations
 
-- **Linux host only so far.** The production front-end targets qemu-user;
-  the system-VM transport (qemu-system + ivshmem, polling) is proven end to
-  end on Linux (`tests/vm-test.sh`) and is the base for the planned Windows
-  host side (MinGW front-end + qemu-system-aarch64 for Windows).
+- **Windows needs a patched QEMU build — the main open risk.** Verified
+  against qemu master: `memory-backend-file` is compiled only for POSIX
+  hosts (`system/physmem.c`), so stock Windows builds (e.g.
+  qemu.weilnetz.de) have *no* host-visible guest RAM at all;
+  ivshmem-plain additionally needs eventfd (qemu gitlab #666, open) and
+  virtfs/9p is restricted to Linux/macOS/FreeBSD hosts. The Win32
+  host-side transport itself is proven end to end under Wine
+  (`./build.sh wintest`, Linux qemu); what remains is a Windows qemu
+  build providing the required features — a patched build, or a stream
+  transport (virtio-serial or slirp TCP) instead of shared memory.
+- **Windows: one VM per plug-in instance.** Each loaded plug-in boots
+  its own qemu-system-aarch64 guest (~512 MB, a few seconds on first
+  load). A shared multi-instance VM (slot-based shared region) is
+  designed-for but not implemented. Testing on real Windows hardware
+  is still pending.
 - **No GUI extension** — the DAW's generic parameter UI is used.
 - **One audio port** per direction, up to 8 channels, 32-bit float audio only
   (no `data64`). Activation is **refused** for blocks over 16384 frames
@@ -319,13 +384,19 @@ tests/clap_host_test.cpp   a minimal CLAP host driving the .clap
 tests/layout_dump.c        protocol layout dump, diffed across arches
 tests/state_tool.cpp       state chunk export/import tool (project transfer)
 tests/real-plugins.sh      real Open MPC plug-in tests (installs via cab-manager)
-tests/vm-test.sh           system-VM test (qemu-system + ivshmem, polling)
+tests/vm-test.sh           system-VM test (qemu-system + ivshmem + 9p share)
+tests/win-test.sh          Win32 transport test under Wine (MinGW harness)
 tests/validate.sh          clap-validator runner
 tools/cab_manager.py       the catalog + install CLI (built into build/cab-manager)
+tools/build-guest-image.sh builds the aarch64 guest image (kernel + initramfs)
+tools/guest/init.c         guest /init: ivshmem setup, 9p mount, exec bridge
 packaging/                 RPM/DEB/tarball packaging, man pages, install.sh
-.github/workflows/ci.yml   CI: build + test + real in a bookworm container
+packaging/build-windows-zip.sh + packaging/windows/   Windows zip + install.bat
+.github/workflows/ci.yml   CI: build + test + real (bookworm) and the Windows
+                           job (MinGW build, Wine transport test, zip)
 Containerfile              Debian bookworm build image (podman)
-build.sh                   local / podman / manager / test / real / validate
+build.sh                   local / podman / manager / windows / wintest /
+                           test / real / validate
 vendor/clap/               vendored CLAP headers (MIT, see vendor/VENDORED.md)
 ```
 

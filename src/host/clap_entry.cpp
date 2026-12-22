@@ -31,9 +31,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <fstream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -44,6 +49,20 @@ namespace {
 
 std::string ownDir()
 {
+#ifdef _WIN32
+    char path[MAX_PATH];
+    HMODULE self;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<const char*>(&ownDir), &self) &&
+        GetModuleFileNameA(self, path, MAX_PATH)) {
+        std::string p = path;
+        size_t slash = p.find_last_of("\\/");
+        if (slash != std::string::npos)
+            return p.substr(0, slash);
+    }
+    return ".";
+#else
     Dl_info info {};
     if (dladdr((void*)&ownDir, &info) && info.dli_fname) {
         std::string p = info.dli_fname;
@@ -52,6 +71,7 @@ std::string ownDir()
             return p.substr(0, slash);
     }
     return ".";
+#endif
 }
 
 /* Per-install configuration. A copied .clap (one per installed plug-in,
@@ -67,11 +87,15 @@ std::string ownDir()
  *                              projects transfer)
  *   id = catalog-id           (fallback id suffix when uid is absent)
  *   name = Display Name      (overrides the CLAP plug-in name)
+ *   runtime = C:\\...\\ClapARMBridge\\runtime   (Windows: dir with
+ *                              qemu-system-aarch64.exe, vmlinuz,
+ *                              initramfs.cpio.gz; selects the system-VM
+ *                              transport instead of qemu-user)
  *
  * The CAB_* environment variables override the sidecar, which keeps the
  * single-plug-in test setup working without any files. */
 struct Settings {
-    std::string pluginPath, qemu, sysroot, bridgeBin, uid, id, name;
+    std::string pluginPath, qemu, sysroot, bridgeBin, uid, id, name, runtime;
 };
 
 static Settings g_settings;
@@ -107,6 +131,7 @@ static bool loadSidecar(const std::string& path, Settings& out)
         else if (key == "uid") out.uid = val;
         else if (key == "id") out.id = val;
         else if (key == "name") out.name = val;
+        else if (key == "runtime") out.runtime = val;
     }
     return true;
 }
@@ -116,6 +141,118 @@ static void applyEnv(const char* name, std::string& field)
     const char* v = getenv(name);
     if (v && *v)
         field = v;
+}
+
+#ifdef _WIN32
+/* ---- system-VM transport (Windows) ----
+ * With a runtime dir configured, the front-end launches qemu-system-
+ * aarch64 itself: the guest image boots the same bridge_aarch64, the
+ * shared block lives in an ivshmem BAR backed by a per-instance temp
+ * file, and installed plug-ins reach the guest through a read-only 9p
+ * share mounted at /plugins. */
+struct VmLaunch {
+    std::string shmPath;
+    std::string guestPluginPath;
+    std::vector<std::string> cmd;
+};
+
+static size_t nextPow2(size_t n)
+{
+    size_t p = 4096;
+    while (p < n)
+        p *= 2;
+    return p;
+}
+
+static std::string pathDir(const std::string& p)
+{
+    size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? "." : p.substr(0, slash);
+}
+
+static VmLaunch vmSetup()
+{
+    VmLaunch vm;
+    char temp[MAX_PATH];
+    std::string dir = GetTempPathA(MAX_PATH, temp) ? temp : ".";
+    size_t region = nextPow2(sizeof(BridgeShared));
+    /* Allocate the backing file exclusively (CREATE_NEW + retry): each
+     * installed .clap is its own DLL with its own counter, so two wrappers
+     * in one DAW process would otherwise pick the same name, and the
+     * second create would truncate the first plug-in's mapped file.
+     * CREATE_NEW also skips stale files from crashed runs. */
+    static LONG counter = 0;
+    HANDLE f = INVALID_HANDLE_VALUE;
+    DWORD err = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 100 && f == INVALID_HANDLE_VALUE; attempt++) {
+        vm.shmPath = dir + "cab-bridge-" + std::to_string(GetCurrentProcessId()) + "-" +
+                     std::to_string(InterlockedIncrement(&counter)) + ".bin";
+        f = CreateFileA(vm.shmPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) {
+            err = GetLastError();
+            if (err != ERROR_FILE_EXISTS)
+                break;
+        }
+    }
+    if (f == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("clap-arm64-bridge: cannot create " + vm.shmPath +
+                                 " (" + std::to_string(err) + ")");
+    /* Pre-size the backing file to the whole ivshmem region: qemu maps
+     * all of it and the guest must never fault past the file end. */
+    LARGE_INTEGER off;
+    off.QuadPart = (LONGLONG)region;
+    if (!SetFilePointerEx(f, off, nullptr, FILE_BEGIN) || !SetEndOfFile(f)) {
+        CloseHandle(f);
+        throw std::runtime_error("clap-arm64-bridge: cannot size " + vm.shmPath);
+    }
+    CloseHandle(f);
+    const std::string& rt = g_settings.runtime;
+    /* Installed plug-ins live in <root>\plugins next to the runtime dir;
+     * the guest sees them read-only at /plugins. */
+    std::string pluginsRoot = pathDir(rt) + "\\plugins";
+    std::string rel = g_settings.pluginPath;
+    if (rel.compare(0, pluginsRoot.size(), pluginsRoot) == 0)
+        rel = rel.substr(pluginsRoot.size());
+    else
+        rel = "\\" + rel.substr(rel.find_last_of("\\/") + 1);
+    for (char& c : rel)
+        if (c == '\\')
+            c = '/';
+    vm.guestPluginPath = "/plugins" + rel;
+
+    vm.cmd = {
+        rt + "\\qemu-system-aarch64.exe",
+        "-machine", "virt", "-cpu", "cortex-a57", "-m", "512M", "-smp", "2",
+        "-display", "none", "-serial", "null:", "-nic", "none",
+        "-kernel", rt + "\\vmlinuz",
+        "-initrd", rt + "\\initramfs.cpio.gz",
+        "-append", "console=ttyAMA0",
+        "-object", "memory-backend-file,id=shm,mem-path=" + vm.shmPath +
+                   ",size=" + std::to_string(region) + ",share=on",
+        "-device", "ivshmem-plain,memdev=shm",
+        "-virtfs", "local,path=" + pluginsRoot + ",mount_tag=plugins,security_model=none,readonly=on",
+    };
+    return vm;
+}
+#endif
+
+/* Builds the bridge for the configured transport: the system VM when a
+ * runtime dir is set (Windows), else qemu-user. guestPath receives the
+ * path to pass to bridge->open() (the in-guest path in VM mode). No
+ * shared state: concurrent plug-in inits each get their own VM launch. */
+static cab::BridgeInstance* makeBridge(std::string& guestPath)
+{
+#ifdef _WIN32
+    if (!g_settings.runtime.empty()) {
+        VmLaunch vm = vmSetup();
+        guestPath = vm.guestPluginPath;
+        return new cab::BridgeInstance("", "", "", vm.shmPath, vm.cmd);
+    }
+#endif
+    guestPath = g_settings.pluginPath;
+    return new cab::BridgeInstance(g_settings.qemu, g_settings.sysroot, g_settings.bridgeBin);
 }
 
 const char* const pluginFeatures[] = {
@@ -202,16 +339,17 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
         return false;
     }
     self->bridge = nullptr;
+    std::string guestPath;
     try {
-        self->bridge = new cab::BridgeInstance(g_settings.qemu, g_settings.sysroot, g_settings.bridgeBin);
+        self->bridge = makeBridge(guestPath);
     } catch (const std::exception& e) {
         /* memfd/fork/resource failures must not escape into the DAW. */
         fprintf(stderr, "clap-arm64-bridge: cannot start the bridge process: %s\n", e.what());
         return false;
     }
-    if (!self->bridge->open(g_settings.pluginPath, self->info)) {
+    if (!self->bridge->open(guestPath, self->info)) {
         fprintf(stderr, "clap-arm64-bridge: failed to open %s through the bridge\n",
-                g_settings.pluginPath.c_str());
+                guestPath.c_str());
         delete self->bridge;
         self->bridge = nullptr;
         return false;
@@ -897,13 +1035,14 @@ struct PresetProvider {
     {
         if (opened) return true;
         if (g_settings.pluginPath.empty()) return false;
+        std::string guestPath;
         try {
-            bridge = new cab::BridgeInstance(g_settings.qemu, g_settings.sysroot, g_settings.bridgeBin);
+            bridge = makeBridge(guestPath);
         } catch (const std::exception&) {
             bridge = nullptr;
             return false;
         }
-        if (!bridge->open(g_settings.pluginPath, info)) {
+        if (!bridge->open(guestPath, info)) {
             delete bridge;
             bridge = nullptr;
             return false;
@@ -1083,6 +1222,7 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     applyEnv("CAB_UID", s.uid);
     applyEnv("CAB_ID", s.id);
     applyEnv("CAB_NAME", s.name);
+    applyEnv("CAB_RUNTIME", s.runtime);
     if (s.qemu.empty()) s.qemu = "qemu-aarch64";
     if (s.sysroot.empty()) s.sysroot = "/usr/aarch64-linux-gnu";
     if (s.bridgeBin.empty()) s.bridgeBin = ownDir() + "/bridge_aarch64";

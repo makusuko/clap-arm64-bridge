@@ -19,6 +19,9 @@
 #include <stdexcept>
 #include <string>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
@@ -26,12 +29,16 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "bridge_protocol.h"
+#ifndef _WIN32
 #include "bridge_sync.h"
+#endif
 
 namespace cab {
 
+#ifndef _WIN32
 /* Resolves the qemu-user binary: an explicit path is used as-is; a bare
  * name is searched in PATH, falling back to the -static variant
  * (qemu-user-static ships qemu-aarch64-static, not qemu-aarch64). */
@@ -250,6 +257,190 @@ struct BridgeInstance::Impl {
         }
     }
 };
+#else /* _WIN32: file mapping + CreateProcess + spin, no futexes/memfd */
+
+struct BridgeInstance::Impl {
+    BridgeShared* sh = nullptr;
+    bool opened = false;
+    bool poll = false;
+    bool vmMode = false; /* launchCmd set: system VM, slow first command */
+    BridgeInfo info;
+    uint32_t nextRequest = 0;
+    std::mutex lock;
+    HANDLE mapping = nullptr;
+    HANDLE process = nullptr;
+    std::string shmPath;
+
+    /* One command-line argument, quoted per the MSVCRT rules when it
+     * contains spaces or quotes: backslashes double before a quote and
+     * before the closing quote. */
+    static std::string quoteArg(const std::string& a)
+    {
+        if (a.find_first_of(" \t\"") == std::string::npos)
+            return a;
+        std::string r = "\"";
+        size_t backslashes = 0;
+        for (char c : a) {
+            if (c == '\\') {
+                backslashes++;
+                continue;
+            }
+            if (c == '"')
+                r.append(backslashes * 2 + 1, '\\');
+            else
+                r.append(backslashes, '\\');
+            backslashes = 0;
+            r += c;
+        }
+        r.append(backslashes * 2, '\\');
+        r += '"';
+        return r;
+    }
+
+    Impl(const std::string& q, const std::string& s, const std::string& b,
+         const std::string& shm, const std::vector<std::string>& cmd)
+        : poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty()), shmPath(shm)
+    {
+        if (shm.empty())
+            throw std::runtime_error(
+                poll ? "launchCmd requires a shared file path"
+                     : "the memfd transport is POSIX-only; pass shmPath or launchCmd");
+        HANDLE file = CreateFileA(shmPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            throw std::runtime_error("CreateFile: " + std::to_string(GetLastError()));
+        LARGE_INTEGER size;
+        if (!GetFileSizeEx(file, &size)) {
+            DWORD err = GetLastError();
+            CloseHandle(file);
+            throw std::runtime_error("GetFileSizeEx: " + std::to_string(err));
+        }
+        if (size.QuadPart < (LONGLONG)sizeof(BridgeShared)) {
+            /* Never shrink an existing file: a system-VM backing file is
+             * pre-sized to the power-of-two ivshmem region. */
+            LARGE_INTEGER off;
+            off.QuadPart = sizeof(BridgeShared);
+            if (!SetFilePointerEx(file, off, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
+                DWORD err = GetLastError();
+                CloseHandle(file);
+                throw std::runtime_error("sizing the shared file: " + std::to_string(err));
+            }
+        }
+        mapping = CreateFileMappingA(file, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+        CloseHandle(file);
+        if (!mapping)
+            throw std::runtime_error("CreateFileMapping: " + std::to_string(GetLastError()));
+        sh = static_cast<BridgeShared*>(
+            MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(BridgeShared)));
+        if (!sh) {
+            CloseHandle(mapping);
+            mapping = nullptr;
+            throw std::runtime_error("MapViewOfFile: " + std::to_string(GetLastError()));
+        }
+        memset(sh, 0, sizeof(BridgeShared));
+        sh->magic = BRIDGE_MAGIC;
+
+        std::vector<std::string> args = cmd;
+        if (args.empty())
+            args = { q, "-L", s, b, "--map", shmPath };
+        std::string line;
+        for (size_t i = 0; i < args.size(); i++) {
+            if (i)
+                line += ' ';
+            line += quoteArg(args[i]);
+        }
+        STARTUPINFOA si = {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = {};
+        if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            DWORD err = GetLastError();
+            UnmapViewOfFile(sh);
+            sh = nullptr;
+            CloseHandle(mapping);
+            mapping = nullptr;
+            DeleteFileA(shmPath.c_str());
+            throw std::runtime_error("CreateProcess: " + std::to_string(err));
+        }
+        CloseHandle(pi.hThread);
+        process = pi.hProcess;
+    }
+
+    ~Impl()
+    {
+        closeLocked();
+        if (sh)
+            UnmapViewOfFile(sh);
+        if (mapping)
+            CloseHandle(mapping);
+        if (poll && !shmPath.empty())
+            DeleteFileA(shmPath.c_str());
+    }
+
+    bool childDead()
+    {
+        return !process || WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+    }
+
+    void closeLocked()
+    {
+        if (opened) {
+            command(BRIDGE_CMD_CLOSE, 1000);
+            opened = false;
+        }
+        if (process) {
+            if (WaitForSingleObject(process, 1000) == WAIT_TIMEOUT) {
+                /* TerminateProcess is asynchronous: wait for the exit
+                 * before the destructor deletes the backing file, or the
+                 * delete fails while the child still maps it. */
+                TerminateProcess(process, 1);
+                WaitForSingleObject(process, INFINITE);
+            }
+            CloseHandle(process);
+            process = nullptr;
+        }
+    }
+
+    /* One command round trip; the caller holds the lock and has
+     * already written the command's arguments into the shared block.
+     * Returns false when the bridge process died. */
+    bool command(uint32_t cmd, int timeoutMs = 5000)
+    {
+        sh->command = cmd;
+        uint32_t req = ++nextRequest;
+        __atomic_store_n(&sh->request, req, __ATOMIC_RELEASE);
+        /* No futexes cross the VM boundary: spin on the reply word,
+         * yielding the core periodically; the deadline bounds the spin. */
+        const auto deadline = std::chrono::steady_clock::now()
+                            + std::chrono::milliseconds(timeoutMs);
+        for (uint64_t spins = 0;; spins++) {
+            if (__atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE) == req)
+                return true;
+            if (childDead()) {
+                opened = false;
+                return false;
+            }
+            if ((spins & 0xFFF) == 0) {
+                if (std::chrono::steady_clock::now() >= deadline)
+                    break;
+                SwitchToThread();
+            }
+        }
+        /* Timed out: the child may still be executing the command and
+         * would corrupt the shared block when the next command reuses
+         * it. Kill the child; the instance is dead from here on. */
+        if (process) {
+            TerminateProcess(process, 1);
+            WaitForSingleObject(process, INFINITE);
+        }
+        opened = false;
+        return false;
+    }
+};
+#endif
 
 BridgeInstance::BridgeInstance(const std::string& qemu, const std::string& sysroot,
                                const std::string& bridgeBin, const std::string& shmPath,

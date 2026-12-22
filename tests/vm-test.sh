@@ -9,12 +9,19 @@
 # directory must contain:
 #
 #   vmlinuz            aarch64 Linux kernel
-#   initramfs.cpio.gz  initramfs with /init, /bridge_aarch64,
-#                      /plugin/test_gain.so and the runtime libraries;
-#                      /init finds the ivshmem device (1af4:1110) and
+#   initramfs.cpio.gz  initramfs with /init, /bridge_aarch64, the
+#                      runtime libraries and the 9p module chain;
+#                      /init finds the ivshmem device (1af4:1110),
+#                      mounts the host plug-in share at /plugins and
 #                      execs the bridge with --map <resource2>
+#                      (build it with tools/build-guest-image.sh)
 #   size.txt           power-of-two ivshmem region size, >= sizeof
 #                      (BridgeShared) (see include/bridge_protocol.h)
+#
+# The test plug-in reaches the guest through the same 9p share the
+# Windows front-end uses for installed plug-ins: the host stages
+# build/aarch64/test_gain.so into a directory shared read-only at
+# /plugins, and the bridge opens /plugins/test_gain.so.
 #
 # Usage: tests/vm-test.sh GUEST_IMAGE_DIR
 set -u
@@ -37,16 +44,20 @@ truncate -s "$SIZE" "$SHM"
 # Stage the image files under the space-free $WORK: the launch command
 # is split on spaces by the test harness, so paths must not contain any.
 cp "$IMG/vmlinuz" "$IMG/initramfs.cpio.gz" "$WORK/"
+[ -f build/aarch64/test_gain.so ] || { echo "vm-test: run ./build.sh local first" >&2; exit 2; }
+mkdir "$WORK/plugdir"
+cp build/aarch64/test_gain.so "$WORK/plugdir/"
 LAUNCH="qemu-system-aarch64 -machine virt -cpu cortex-a57 -m 512M -smp 2"
 LAUNCH="$LAUNCH -display none -serial file:$WORK/serial.log -nic none"
 LAUNCH="$LAUNCH -kernel $WORK/vmlinuz -initrd $WORK/initramfs.cpio.gz"
 LAUNCH="$LAUNCH -append console=ttyAMA0"
 LAUNCH="$LAUNCH -object memory-backend-file,id=shm,mem-path=$SHM,size=$SIZE,share=on"
 LAUNCH="$LAUNCH -device ivshmem-plain,memdev=shm"
+LAUNCH="$LAUNCH -virtfs local,path=$WORK/plugdir,mount_tag=plugins,security_model=none,readonly=on"
 
-echo "== system-VM bridge test (qemu-system + ivshmem, polling transport) =="
+echo "== system-VM bridge test (qemu-system + ivshmem + 9p share, polling transport) =="
 echo "   guest image: $IMG (region $SIZE bytes)"
-CAB_VM_LAUNCH="$LAUNCH" ./build/x86_64/test_host - - - /plugin/test_gain.so - "$SHM"
+CAB_VM_LAUNCH="$LAUNCH" ./build/x86_64/test_host - - - /plugins/test_gain.so - "$SHM"
 rc=$?
 if [ $rc -ne 0 ]; then
     echo "--- guest serial log (last 30 lines) ---"
