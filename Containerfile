@@ -16,4 +16,5 @@ RUN apt-get update \
       curl \
       ca-certificates \
       xz-utils \
+      make \
  && rm -rf /var/lib/apt/lists/*

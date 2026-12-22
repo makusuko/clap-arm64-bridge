@@ -43,10 +43,20 @@ public:
      * with -kernel/-initrd/-device ivshmem-plain) instead of the
      * qemu-user exec; implies the polling transport and requires
      * shmPath. The plug-in path passed to open() must then be a path
-     * inside the guest. */
+     * inside the guest.
+     * ramBase + shmAddrFile select the RAM-backed transport (for hosts
+     * whose qemu has no ivshmem, e.g. macOS): the whole guest RAM is a
+     * host-visible backing file (shmPath, pre-sized by the caller), the
+     * guest's cab_shm.ko carves the block out of that RAM and writes
+     * its physical address to shmAddrFile (a file inside a rw 9p
+     * share); the host maps the block at <phys - ramBase> once the
+     * address appears and publishes the bridge magic. Requires
+     * launchCmd; shmAddrFile must be a fresh path per instance (the
+     * constructor unlinks a stale one). Not implemented on Windows. */
     BridgeInstance(const std::string& qemu, const std::string& sysroot,
                    const std::string& bridgeBin, const std::string& shmPath = "",
-                   const std::vector<std::string>& launchCmd = {});
+                   const std::vector<std::string>& launchCmd = {},
+                   uint64_t ramBase = 0, const std::string& shmAddrFile = "");
     ~BridgeInstance();
 
     BridgeInstance(const BridgeInstance&) = delete;

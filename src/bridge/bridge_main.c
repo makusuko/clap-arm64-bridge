@@ -19,7 +19,9 @@
  *
  *   bridge_aarch64 --map /sys/bus/pci/devices/0000:00:01.0/resource2
  *
- * (A plain file works too -- same code path, handy for tests.) */
+ * (A plain file works too -- same code path, handy for tests. The
+ * RAM-backed transport maps the cab_shm chardev instead; see
+ * tools/guest/cab_shm.c.) */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -293,9 +295,10 @@ int main(int argc, char** argv)
     size_t size = sizeof(BridgeShared);
     if (!strcmp(argv[1], "--map")) {
         /* Polling transport: the shared block lives in a file the host
-         * also maps (an ivshmem BAR via sysfs under qemu-system, or a
-         * plain file). No futexes cross this boundary -- both sides
-         * poll the sequence words. */
+         * also maps (an ivshmem BAR via sysfs under qemu-system, the
+         * cab_shm chardev of the RAM-backed transport, or a plain
+         * file). No futexes cross this boundary -- both sides poll the
+         * sequence words. */
         if (argc < 3) {
             fprintf(stderr, "usage: bridge_aarch64 --map PATH\n");
             return 2;

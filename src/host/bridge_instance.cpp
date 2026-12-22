@@ -74,52 +74,71 @@ struct BridgeInstance::Impl {
     bool opened = false;
     bool poll = false; /* polling transport: named file + spin, no futexes */
     bool vmMode = false; /* launchCmd set: system VM, slow first command */
+    bool ramMode = false; /* RAM-backed transport: block carved out of guest RAM */
+    uint64_t ramBase = 0; /* guest RAM physical base (virt: 0x40000000) */
+    std::string shmAddrFile; /* ctl-share file the guest writes the block phys to */
     BridgeInfo info;
     uint32_t nextRequest = 0;
     std::mutex lock;
 
     Impl(const std::string& q, const std::string& s, const std::string& b,
-         const std::string& shm, const std::vector<std::string>& cmd)
+         const std::string& shm, const std::vector<std::string>& cmd,
+         uint64_t ramBase, const std::string& addrFile)
         : qemu(resolveQemu(q)), sysroot(s), bridgeBin(b), shmPath(shm),
-          launchCmd(cmd), poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty())
+          launchCmd(cmd), poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty()),
+          ramMode(!addrFile.empty()), ramBase(ramBase), shmAddrFile(addrFile)
     {
         if (!cmd.empty() && shm.empty())
             throw std::runtime_error("launchCmd requires a shared file path");
+        if (ramMode && cmd.empty())
+            throw std::runtime_error("the RAM-backed transport requires launchCmd");
+        if (ramMode && !ramBase)
+            throw std::runtime_error("the RAM-backed transport requires ramBase");
+        if (ramMode)
+            /* A stale address from an earlier launch would be accepted
+             * before the new guest publishes its own; the caller uses a
+             * fresh path per instance, this is belt and braces. */
+            unlink(shmAddrFile.c_str());
         if (poll)
             /* Polling transport: a named file both sides map. The guest
              * opens it itself via --map PATH, so the fd is only needed
-             * here for sizing and the initial mapping. */
-            fd = ::open(shmPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+             * here for sizing and the initial mapping. In RAM-backed
+             * mode the file is the pre-sized guest-RAM backing file and
+             * must already exist. */
+            fd = ::open(shmPath.c_str(), O_RDWR | (ramMode ? 0 : O_CREAT) | O_CLOEXEC, 0600);
         else
             fd = memfd_create("cab-bridge", MFD_CLOEXEC);
         if (fd < 0)
             throw std::runtime_error(std::string(poll ? "shm open: " : "memfd_create: ")
                                      + strerror(errno));
-        try {
-            /* Never shrink an existing file: a system-VM backing file
-             * is pre-sized to the power-of-two ivshmem region. */
-            struct stat st;
-            if (fstat(fd, &st) != 0)
-                throw std::runtime_error(std::string("fstat: ") + strerror(errno));
-            if (st.st_size < (off_t)sizeof(BridgeShared)
-                && ftruncate(fd, (off_t)sizeof(BridgeShared)) != 0)
-                throw std::runtime_error(std::string("ftruncate: ") + strerror(errno));
-            void* map = mmap(nullptr, sizeof(BridgeShared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (map == MAP_FAILED)
-                throw std::runtime_error(std::string("mmap: ") + strerror(errno));
-            sh = static_cast<BridgeShared*>(map);
-            memset(sh, 0, sizeof(BridgeShared));
-            sh->magic = BRIDGE_MAGIC;
-        } catch (...) {
-            if (sh) munmap(sh, sizeof(BridgeShared));
-            ::close(fd);
-            fd = -1;
-            throw;
+        if (!ramMode) {
+            try {
+                /* Never shrink an existing file: a system-VM backing
+                 * file is pre-sized to the power-of-two ivshmem region. */
+                struct stat st;
+                if (fstat(fd, &st) != 0)
+                    throw std::runtime_error(std::string("fstat: ") + strerror(errno));
+                if (st.st_size < (off_t)sizeof(BridgeShared)
+                    && ftruncate(fd, (off_t)sizeof(BridgeShared)) != 0)
+                    throw std::runtime_error(std::string("ftruncate: ") + strerror(errno));
+                void* map = mmap(nullptr, sizeof(BridgeShared), PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, fd, 0);
+                if (map == MAP_FAILED)
+                    throw std::runtime_error(std::string("mmap: ") + strerror(errno));
+                sh = static_cast<BridgeShared*>(map);
+                memset(sh, 0, sizeof(BridgeShared));
+                sh->magic = BRIDGE_MAGIC;
+            } catch (...) {
+                if (sh) munmap(sh, sizeof(BridgeShared));
+                ::close(fd);
+                fd = -1;
+                throw;
+            }
         }
 
         pid = fork();
         if (pid < 0) {
-            munmap(sh, sizeof(BridgeShared));
+            if (sh) munmap(sh, sizeof(BridgeShared));
             ::close(fd);
             fd = -1;
             sh = nullptr;
@@ -151,11 +170,74 @@ struct BridgeInstance::Impl {
             }
             _exit(127);
         }
+        if (ramMode) {
+            /* The guest carves the block out of its RAM only after
+             * boot, so the mapping happens here, post-launch. */
+            try {
+                mapRamBlock();
+            } catch (...) {
+                if (pid > 0) { /* childDead() may have reaped it already */
+                    kill(pid, SIGKILL);
+                    waitpid(pid, nullptr, 0);
+                    pid = -1;
+                }
+                ::close(fd);
+                fd = -1;
+                throw;
+            }
+        }
         if (poll) {
             /* The parent keeps only the mapping, not the descriptor. */
             ::close(fd);
             fd = -1;
         }
+    }
+
+    /* RAM-backed transport: wait for the guest to report its block's
+     * physical address (it writes it to the ctl share once cab_shm.ko
+     * has carved the block out of the guest RAM), then map the block
+     * inside the guest-RAM backing file and publish the magic. */
+    void mapRamBlock()
+    {
+        uint64_t off = 0;
+        bool got = false;
+        for (int i = 0; i < 1200 && !got; i++) { /* 60 s at 50 ms */
+            int afd = ::open(shmAddrFile.c_str(), O_RDONLY | O_CLOEXEC);
+            if (afd >= 0) {
+                char buf[64];
+                ssize_t n = read(afd, buf, sizeof(buf) - 1);
+                ::close(afd);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    uint64_t phys = strtoull(buf, nullptr, 0);
+                    if (phys < ramBase || (phys - ramBase) % 4096)
+                        throw std::runtime_error("bad block address from the guest");
+                    off = phys - ramBase;
+                    got = true;
+                }
+            }
+            if (!got) {
+                if (childDead())
+                    throw std::runtime_error("guest exited before sharing its RAM block");
+                usleep(50000);
+            }
+        }
+        if (!got)
+            throw std::runtime_error("timed out waiting for the guest RAM block address");
+        struct stat st;
+        if (fstat(fd, &st) != 0)
+            throw std::runtime_error(std::string("fstat: ") + strerror(errno));
+        if ((uint64_t)st.st_size < off + sizeof(BridgeShared))
+            throw std::runtime_error("guest RAM backing file smaller than the shared block");
+        void* map = mmap(nullptr, sizeof(BridgeShared), PROT_READ | PROT_WRITE,
+                         MAP_SHARED, fd, (off_t)off);
+        if (map == MAP_FAILED)
+            throw std::runtime_error(std::string("mmap: ") + strerror(errno));
+        sh = static_cast<BridgeShared*>(map);
+        memset(sh, 0, sizeof(BridgeShared));
+        /* Release store: the guest polls the magic with an acquire load
+         * and must see the memset block, never a half-written one. */
+        __atomic_store_n(&sh->magic, BRIDGE_MAGIC, __ATOMIC_RELEASE);
     }
 
     ~Impl()
@@ -298,9 +380,13 @@ struct BridgeInstance::Impl {
     }
 
     Impl(const std::string& q, const std::string& s, const std::string& b,
-         const std::string& shm, const std::vector<std::string>& cmd)
+         const std::string& shm, const std::vector<std::string>& cmd,
+         uint64_t /*ramBase*/, const std::string& addrFile)
         : poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty()), shmPath(shm)
     {
+        if (!addrFile.empty())
+            throw std::runtime_error(
+                "the RAM-backed transport is not implemented on Windows");
         if (shm.empty())
             throw std::runtime_error(
                 poll ? "launchCmd requires a shared file path"
@@ -316,11 +402,12 @@ struct BridgeInstance::Impl {
             CloseHandle(file);
             throw std::runtime_error("GetFileSizeEx: " + std::to_string(err));
         }
-        if (size.QuadPart < (LONGLONG)sizeof(BridgeShared)) {
+        const LONGLONG need = (LONGLONG)sizeof(BridgeShared);
+        if (size.QuadPart < need) {
             /* Never shrink an existing file: a system-VM backing file is
              * pre-sized to the power-of-two ivshmem region. */
             LARGE_INTEGER off;
-            off.QuadPart = sizeof(BridgeShared);
+            off.QuadPart = need;
             if (!SetFilePointerEx(file, off, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
                 DWORD err = GetLastError();
                 CloseHandle(file);
@@ -444,8 +531,9 @@ struct BridgeInstance::Impl {
 
 BridgeInstance::BridgeInstance(const std::string& qemu, const std::string& sysroot,
                                const std::string& bridgeBin, const std::string& shmPath,
-                               const std::vector<std::string>& launchCmd)
-    : impl_(new Impl(qemu, sysroot, bridgeBin, shmPath, launchCmd))
+                               const std::vector<std::string>& launchCmd,
+                               uint64_t ramBase, const std::string& shmAddrFile)
+    : impl_(new Impl(qemu, sysroot, bridgeBin, shmPath, launchCmd, ramBase, shmAddrFile))
 {
 }
 

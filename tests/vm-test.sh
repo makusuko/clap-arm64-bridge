@@ -31,7 +31,26 @@ IMG="${1:?usage: vm-test.sh GUEST_IMAGE_DIR}"
 [ -f "$IMG/vmlinuz" ] && [ -f "$IMG/initramfs.cpio.gz" ] && [ -f "$IMG/size.txt" ] \
     || { echo "vm-test: $IMG needs vmlinuz, initramfs.cpio.gz, size.txt" >&2; exit 2; }
 SIZE=$(cat "$IMG/size.txt")
-command -v qemu-system-aarch64 >/dev/null || { echo "vm-test: qemu-system-aarch64 missing" >&2; exit 2; }
+QEMU=qemu-system-aarch64
+command -v "$QEMU" >/dev/null || { echo "vm-test: $QEMU missing" >&2; exit 2; }
+
+# Accelerator: ask the binary what it supports and prefer the native
+# hypervisor with a TCG fallback (HVF on macOS, KVM on Linux/aarch64).
+# The fallback list is a -machine accel= property (qemu 10.2 rejects
+# colon lists in -accel itself). x86_64 hosts running an aarch64 guest
+# are TCG only, so this is usually a no-op. CPU: cortex-a57 under plain
+# TCG; max when a hypervisor may be used (named models are rejected by
+# KVM on most ARM hosts). See tests/ram-test.sh.
+MACHINE_ACCEL=""
+CPU=cortex-a57
+ACCELS=$("$QEMU" -accel help 2>/dev/null | tail -n +2)
+if printf '%s\n' "$ACCELS" | grep -qx hvf; then
+    MACHINE_ACCEL=",accel=hvf:tcg"
+    CPU=max
+elif printf '%s\n' "$ACCELS" | grep -qx kvm; then
+    MACHINE_ACCEL=",accel=kvm:tcg"
+    CPU=max
+fi
 
 WORK=$(mktemp -d /tmp/cab-vm.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
@@ -41,13 +60,14 @@ truncate -s "$SIZE" "$SHM"
 # The guest finds the ivshmem BAR itself; the host only shares the
 # backing file. Default machine layout (highmem=on): the kernel needs
 # the mem64 PCI window to assign the ivshmem 64-bit prefetchable BAR.
-# Stage the image files under the space-free $WORK: the launch command
-# is split on spaces by the test harness, so paths must not contain any.
+# Stage the image files under the space-free $WORK anyway (the launch
+# command is parsed by the test harness; quotes group spaces, but
+# space-free paths keep it simple).
 cp "$IMG/vmlinuz" "$IMG/initramfs.cpio.gz" "$WORK/"
 [ -f build/aarch64/test_gain.so ] || { echo "vm-test: run ./build.sh local first" >&2; exit 2; }
 mkdir "$WORK/plugdir"
 cp build/aarch64/test_gain.so "$WORK/plugdir/"
-LAUNCH="qemu-system-aarch64 -machine virt -cpu cortex-a57 -m 512M -smp 2"
+LAUNCH="$QEMU -machine virt$MACHINE_ACCEL -cpu $CPU -m 512M -smp 2"
 LAUNCH="$LAUNCH -display none -serial file:$WORK/serial.log -nic none"
 LAUNCH="$LAUNCH -kernel $WORK/vmlinuz -initrd $WORK/initramfs.cpio.gz"
 LAUNCH="$LAUNCH -append console=ttyAMA0"
