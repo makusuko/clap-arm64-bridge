@@ -8,6 +8,7 @@
 #   ./build.sh local    build with the machine's own compilers
 #   ./build.sh podman   build inside a debian:bookworm podman container
 #   ./build.sh windows  cross-build the Windows front-end + test harness (MinGW)
+#   ./build.sh macos    cross-build the macOS front-end bundle (zig, universal2)
 #   ./build.sh wintest  run the Windows transport test under Wine (after windows)
 #   ./build.sh test     run the end-to-end tests (after a build)
 #   ./build.sh real     test with real Open MPC plug-ins (network, cached)
@@ -119,6 +120,62 @@ build_windows() {
     fi
 }
 
+# zig cross-build of the macOS side: the front-end as a universal2
+# (x86_64 + arm64) Mach-O inside a .clap bundle (Contents/MacOS binary +
+# Contents/Info.plist, the structure strict hosts require), plus a
+# universal2 clap_host_test for smoke tests. Needs zig and llvm-lipo.
+# Override: ZIG, LIPO, MACOS_VERSION.
+build_macos() {
+    local zig="${ZIG:-zig}" lipo="${LIPO:-llvm-lipo}"
+    local version="${MACOS_VERSION:-$(sed -n 's/^VERSION=//p' packaging/build-packages.sh)}"
+    [ -n "$version" ] || { echo "macos: cannot read VERSION" >&2; exit 1; }
+    command -v "$zig" >/dev/null || { echo "macos: zig not found" >&2; exit 1; }
+    command -v "$lipo" >/dev/null || { echo "macos: llvm-lipo not found (LLVM)" >&2; exit 1; }
+    local out=build/macos
+    rm -rf "$out"
+    mkdir -p "$out"
+    echo "== macOS side (zig cross-build, universal2) =="
+    local slice
+    for slice in x86_64-macos aarch64-macos; do
+        "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 -fPIC -dynamiclib \
+            -Iinclude -Isrc/host -Ivendor/clap/include \
+            -o "$out/front-$slice.dylib" \
+            src/host/clap_entry.cpp src/host/bridge_instance.cpp
+        "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 \
+            -Ivendor/clap/include \
+            -o "$out/clap_host_test-$slice" tests/clap_host_test.cpp
+    done
+    local bundle="$out/clap-arm64-bridge.clap"
+    mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+    "$lipo" -create "$out/front-x86_64-macos.dylib" "$out/front-aarch64-macos.dylib" \
+        -output "$bundle/Contents/MacOS/clap-arm64-bridge"
+    "$lipo" -create "$out/clap_host_test-x86_64-macos" "$out/clap_host_test-aarch64-macos" \
+        -output "$out/clap_host_test"
+    rm -f "$out"/front-*.dylib "$out"/clap_host_test-*
+    cat > "$bundle/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>clap-arm64-bridge</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.clap-arm64-bridge</string>
+    <key>CFBundleName</key>
+    <string>clap-arm64-bridge</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$version</string>
+    <key>CFBundleVersion</key>
+    <string>$version</string>
+</dict>
+</plist>
+EOF
+    "$lipo" -info "$bundle/Contents/MacOS/clap-arm64-bridge"
+    echo "built $bundle (universal2) and $out/clap_host_test"
+}
+
 # The exported sysroot is a runtime prefix (qemu-user -L, guest images,
 # packages), not a build toolchain: keep the ELF loader and the
 # versioned shared libraries, drop headers, user-space binaries,
@@ -157,6 +214,7 @@ case "${1:-auto}" in
     podman) build_podman ;;
     manager) build_manager ;;
     windows) build_windows ;;
+    macos)   build_macos ;;
     wintest) tests/win-test.sh "${@:2}" ;;
     test)   run_tests ;;
     real)   tests/real-plugins.sh "${@:2}" ;;
@@ -174,7 +232,7 @@ case "${1:-auto}" in
         fi
         ;;
     *)
-        echo "usage: $0 [local|podman|manager|windows|wintest|test|real|validate|auto]" >&2
+        echo "usage: $0 [local|podman|manager|windows|macos|wintest|test|real|validate|auto]" >&2
         exit 2
         ;;
 esac

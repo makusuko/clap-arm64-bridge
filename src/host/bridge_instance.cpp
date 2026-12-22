@@ -25,15 +25,17 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
+#ifndef __APPLE__
+#include <sys/prctl.h> /* Linux-only: PR_SET_PDEATHSIG */
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 #include "bridge_protocol.h"
-#ifndef _WIN32
-#include "bridge_sync.h"
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include "bridge_sync.h" /* Linux futexes; macOS always polls (VM transport) */
 #endif
 
 namespace cab {
@@ -106,8 +108,17 @@ struct BridgeInstance::Impl {
              * mode the file is the pre-sized guest-RAM backing file and
              * must already exist. */
             fd = ::open(shmPath.c_str(), O_RDWR | (ramMode ? 0 : O_CREAT) | O_CLOEXEC, 0600);
-        else
+        else {
+#ifdef __APPLE__
+            /* macOS has no memfd_create: the qemu-user transport is
+             * Linux-only, macOS always uses the system-VM transport. */
+            throw std::runtime_error(
+                "the qemu-user transport is not available on macOS; "
+                "configure a runtime dir for the system-VM transport");
+#else
             fd = memfd_create("cab-bridge", MFD_CLOEXEC);
+#endif
+        }
         if (fd < 0)
             throw std::runtime_error(std::string(poll ? "shm open: " : "memfd_create: ")
                                      + strerror(errno));
@@ -150,7 +161,9 @@ struct BridgeInstance::Impl {
              * this child; clear the flag only on our own descriptor.
              * The polling transport needs no descriptor: the guest opens
              * the shared file itself via --map PATH. */
-            prctl(PR_SET_PDEATHSIG, SIGKILL);
+#ifndef __APPLE__
+            prctl(PR_SET_PDEATHSIG, SIGKILL); /* Linux-only; macOS has no equivalent */
+#endif
             if (!launchCmd.empty()) {
                 /* System-VM launch (qemu-system-aarch64 & co): exec the
                  * given command; the guest finds the shared block itself. */
@@ -268,8 +281,10 @@ struct BridgeInstance::Impl {
         sh->command = cmd;
         uint32_t req = ++nextRequest;
         __atomic_store_n(&sh->request, req, __ATOMIC_RELEASE);
+#ifndef __APPLE__
         if (!poll)
             bridge_futex_wake(&sh->request);
+#endif
         if (poll) {
             /* Polling transport (qemu-system/ivshmem): no futexes cross
              * the boundary, so spin on the reply word, yielding the
@@ -300,8 +315,11 @@ struct BridgeInstance::Impl {
                 }
                 /* FUTEX_WAIT blocks while the word equals the expected
                  * value, so wait on the value we just read, not on the
-                 * one we are waiting for. */
+                 * one we are waiting for. (Non-poll mode is unreachable
+                 * on macOS -- the constructor rejects it.) */
+#ifndef __APPLE__
                 bridge_futex_wait(&sh->reply, reply, 10);
+#endif
             }
             if (__atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE) == req)
                 return true;

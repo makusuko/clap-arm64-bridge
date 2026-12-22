@@ -35,6 +35,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 #include <fstream>
 #include <map>
@@ -88,9 +91,12 @@ std::string ownDir()
  *   id = catalog-id           (fallback id suffix when uid is absent)
  *   name = Display Name      (overrides the CLAP plug-in name)
  *   runtime = C:\\...\\ClapARMBridge\\runtime   (Windows: dir with
- *                              qemu-system-aarch64.exe, vmlinuz,
- *                              initramfs.cpio.gz; selects the system-VM
- *                              transport instead of qemu-user)
+ *                             qemu-system-aarch64.exe, vmlinuz,
+ *                             initramfs.cpio.gz; selects the system-VM
+ *                             transport instead of qemu-user)
+ *   runtime = /.../ClapARMBridge/runtime       (macOS: same role, RAM-
+ *                             backed transport; qemu-system-aarch64,
+ *                             vmlinuz, initramfs.cpio.gz)
  *
  * The CAB_* environment variables override the sidecar, which keeps the
  * single-plug-in test setup working without any files. */
@@ -143,31 +149,86 @@ static void applyEnv(const char* name, std::string& field)
         field = v;
 }
 
-#ifdef _WIN32
-/* ---- system-VM transport (Windows) ----
+/* ---- system-VM transport (Windows: ivshmem, macOS: RAM-backed) ----
  * With a runtime dir configured, the front-end launches qemu-system-
- * aarch64 itself: the guest image boots the same bridge_aarch64, the
- * shared block lives in an ivshmem BAR backed by a per-instance temp
- * file, and installed plug-ins reach the guest through a read-only 9p
- * share mounted at /plugins. */
+ * aarch64 itself: the guest image boots the same bridge_aarch64, and
+ * installed plug-ins reach the guest through a read-only 9p share
+ * mounted at /plugins. Windows shares the block through an ivshmem BAR
+ * backed by a per-instance temp file; macOS qemu has no ivshmem, so the
+ * whole guest RAM is the backing file and the guest's cab_shm.ko carves
+ * the block out of it (tools/guest/cab_shm.c), handing its physical
+ * address back through a rw 9p control share. */
 struct VmLaunch {
     std::string shmPath;
     std::string guestPluginPath;
+    std::string shareDir; /* host dir exported as the "plugins" 9p share */
     std::vector<std::string> cmd;
+    /* macOS (RAM-backed) only: */
+    std::string addrFile; /* ctl-share file the guest writes the block phys to */
+    std::string tempDir;  /* per-instance dir, removed when the bridge dies */
 };
 
+#if defined(_WIN32) || defined(__APPLE__)
+static std::string pathDir(const std::string& p)
+{
+    size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? "." : p.substr(0, slash);
+}
+
+/* QEMU's key=value suboption syntax separates values on commas; a
+ * literal comma is written as ,, (qemu keyval grammar). */
+static std::string qemuKV(const std::string& v)
+{
+    std::string out;
+    out.reserve(v.size());
+    for (char c : v) {
+        if (c == ',')
+            out += ',';
+        out += c;
+    }
+    return out;
+}
+
+/* Maps the host plug-in path to its in-guest path and the host directory
+ * to export as the "plugins" share. Installed plug-ins live under
+ * <root>/plugins (exported read-only at /plugins); a plug-in outside
+ * that root (CAB_PLUGIN override) exports its own containing directory
+ * under the same tag, so the guest path stays /plugins/<name>. */
+static void resolveGuestPlugin(VmLaunch& vm, const std::string& pluginPath,
+                               const std::string& pluginsRoot)
+{
+    bool inside = false;
+    std::string rel;
+    for (char sep : {'/', '\\'}) {
+        std::string root = pluginsRoot + sep; /* boundary-checked prefix */
+        if (pluginPath.compare(0, root.size(), root) == 0) {
+            rel = pluginPath.substr(root.size());
+            inside = true;
+            break;
+        }
+    }
+    if (inside) {
+        for (char& c : rel)
+            if (c == '\\')
+                c = '/';
+        vm.shareDir = pluginsRoot;
+        vm.guestPluginPath = "/plugins/" + rel;
+    } else {
+        size_t slash = pluginPath.find_last_of("\\/");
+        vm.shareDir = slash == std::string::npos ? "." : pluginPath.substr(0, slash);
+        vm.guestPluginPath = "/plugins/" +
+            (slash == std::string::npos ? pluginPath : pluginPath.substr(slash + 1));
+    }
+}
+#endif
+
+#ifdef _WIN32
 static size_t nextPow2(size_t n)
 {
     size_t p = 4096;
     while (p < n)
         p *= 2;
     return p;
-}
-
-static std::string pathDir(const std::string& p)
-{
-    size_t slash = p.find_last_of("\\/");
-    return slash == std::string::npos ? "." : p.substr(0, slash);
 }
 
 static VmLaunch vmSetup()
@@ -211,16 +272,7 @@ static VmLaunch vmSetup()
     const std::string& rt = g_settings.runtime;
     /* Installed plug-ins live in <root>\plugins next to the runtime dir;
      * the guest sees them read-only at /plugins. */
-    std::string pluginsRoot = pathDir(rt) + "\\plugins";
-    std::string rel = g_settings.pluginPath;
-    if (rel.compare(0, pluginsRoot.size(), pluginsRoot) == 0)
-        rel = rel.substr(pluginsRoot.size());
-    else
-        rel = "\\" + rel.substr(rel.find_last_of("\\/") + 1);
-    for (char& c : rel)
-        if (c == '\\')
-            c = '/';
-    vm.guestPluginPath = "/plugins" + rel;
+    resolveGuestPlugin(vm, g_settings.pluginPath, pathDir(rt) + "\\plugins");
 
     vm.cmd = {
         rt + "\\qemu-system-aarch64.exe",
@@ -229,26 +281,133 @@ static VmLaunch vmSetup()
         "-kernel", rt + "\\vmlinuz",
         "-initrd", rt + "\\initramfs.cpio.gz",
         "-append", "console=ttyAMA0",
-        "-object", "memory-backend-file,id=shm,mem-path=" + vm.shmPath +
+        "-object", "memory-backend-file,id=shm,mem-path=" + qemuKV(vm.shmPath) +
                    ",size=" + std::to_string(region) + ",share=on",
         "-device", "ivshmem-plain,memdev=shm",
-        "-virtfs", "local,path=" + pluginsRoot + ",mount_tag=plugins,security_model=none,readonly=on",
+        "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none,readonly=on",
     };
     return vm;
 }
 #endif
 
-/* Builds the bridge for the configured transport: the system VM when a
- * runtime dir is set (Windows), else qemu-user. guestPath receives the
- * path to pass to bridge->open() (the in-guest path in VM mode). No
- * shared state: concurrent plug-in inits each get their own VM launch. */
-static cab::BridgeInstance* makeBridge(std::string& guestPath)
+#ifdef __APPLE__
+/* RAM-backed vmSetup (macOS): per-instance temp dir holding the guest
+ * RAM backing file and the ctl share; the guest carves the block out of
+ * its RAM and reports the physical address through the share. */
+static const uint64_t kGuestRamBytes = 512ull << 20;
+static const uint64_t kGuestRamBase = 0x40000000; /* qemu virt RAM base */
+
+/* Removes a vmSetup temp dir (the bridge already unlinked the backing
+ * file itself); missing pieces are fine. */
+static void removeVmTemp(const std::string& dir)
 {
-#ifdef _WIN32
+    if (dir.empty()) return;
+    unlink((dir + "/guestram.bin").c_str());
+    unlink((dir + "/ctl/addr").c_str());
+    unlink((dir + "/ctl/addr.tmp").c_str());
+    rmdir((dir + "/ctl").c_str());
+    unlink((dir + "/serial.log").c_str());
+    rmdir(dir.c_str());
+}
+
+static VmLaunch vmSetup()
+{
+    VmLaunch vm;
+    const char* tmp = getenv("TMPDIR");
+    std::string base = (tmp && *tmp) ? tmp : "/tmp";
+    while (base.size() > 1 && base.back() == '/')
+        base.pop_back();
+    char tmpl[512];
+    snprintf(tmpl, sizeof tmpl, "%s/cab-bridge-XXXXXX", base.c_str());
+    if (!mkdtemp(tmpl))
+        throw std::runtime_error("clap-arm64-bridge: mkdtemp failed");
+    vm.tempDir = tmpl;
+    try {
+        vm.shmPath = vm.tempDir + "/guestram.bin";
+        vm.addrFile = vm.tempDir + "/ctl/addr";
+        /* The backing file must exist pre-sized before launch: qemu maps
+         * all of it as guest RAM and the guest must never fault past the
+         * end. Sparse, so only touched pages cost disk. */
+        int fd = open(vm.shmPath.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 || ftruncate(fd, (off_t)kGuestRamBytes) != 0) {
+            if (fd >= 0) close(fd);
+            throw std::runtime_error("clap-arm64-bridge: cannot size " + vm.shmPath);
+        }
+        close(fd);
+        if (mkdir((vm.tempDir + "/ctl").c_str(), 0700) != 0)
+            throw std::runtime_error("clap-arm64-bridge: cannot create the ctl share dir");
+
+        const std::string& rt = g_settings.runtime;
+        /* Installed plug-ins live in <root>/plugins next to the runtime
+         * dir; the guest sees them read-only at /plugins. */
+        resolveGuestPlugin(vm, g_settings.pluginPath, pathDir(rt) + "/plugins");
+
+        /* Prefer the runtime dir's qemu; fall back to PATH (Homebrew)
+         * when the install script did not copy one in. */
+        std::string qemu = rt + "/qemu-system-aarch64";
+        if (access(qemu.c_str(), X_OK) != 0)
+            qemu = "qemu-system-aarch64";
+        vm.cmd = {
+            qemu,
+            /* accel=hvf:tcg: Apple's hypervisor when the qemu build has
+             * it (Apple Silicon), TCG otherwise; -cpu max works under
+             * both (named models are rejected by HVF/KVM). */
+            "-machine", "virt,accel=hvf:tcg,memory-backend=mem",
+            "-cpu", "max", "-m", "512M", "-smp", "2",
+            "-display", "none", "-serial", "file:" + vm.tempDir + "/serial.log",
+            "-nic", "none",
+            /* macOS has no PR_SET_PDEATHSIG: qemu exits when the DAW
+             * (its parent) dies, so a crashed DAW leaves no orphan VM
+             * (qemu >= 7.2). */
+            "-run-with", "exit-with-parent=on",
+            "-kernel", rt + "/vmlinuz",
+            "-initrd", rt + "/initramfs.cpio.gz",
+            "-append", "console=ttyAMA0 cab_shm",
+            "-object", "memory-backend-file,id=mem,mem-path=" + qemuKV(vm.shmPath) +
+                       ",size=" + std::to_string(kGuestRamBytes) + ",share=on",
+            "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none,readonly=on",
+            "-virtfs", "local,path=" + qemuKV(vm.tempDir + "/ctl") + ",mount_tag=cabctl,security_model=none",
+        };
+    } catch (...) {
+        removeVmTemp(vm.tempDir);
+        throw;
+    }
+    return vm;
+}
+#endif
+
+#ifndef __APPLE__
+static void removeVmTemp(const std::string&) {} /* VM temp dirs are macOS-only */
+#endif
+
+/* Builds the bridge for the configured transport: the system VM when a
+ * runtime dir is set (Windows, macOS), else qemu-user. guestPath
+ * receives the path to pass to bridge->open() (the in-guest path in VM
+ * mode); vmTempDir receives the per-instance temp dir to remove when
+ * the bridge is destroyed (macOS). No shared state: concurrent plug-in
+ * inits each get their own VM launch. */
+static cab::BridgeInstance* makeBridge(std::string& guestPath, std::string& vmTempDir)
+{
+#ifndef __APPLE__
+    (void)vmTempDir; /* VM temp dirs are macOS-only */
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
     if (!g_settings.runtime.empty()) {
         VmLaunch vm = vmSetup();
         guestPath = vm.guestPluginPath;
+#ifdef __APPLE__
+        vmTempDir = vm.tempDir;
+        try {
+            return new cab::BridgeInstance("", "", "", vm.shmPath, vm.cmd,
+                                           kGuestRamBase, vm.addrFile);
+        } catch (...) {
+            removeVmTemp(vm.tempDir);
+            vmTempDir.clear();
+            throw;
+        }
+#else
         return new cab::BridgeInstance("", "", "", vm.shmPath, vm.cmd);
+#endif
     }
 #endif
     guestPath = g_settings.pluginPath;
@@ -312,6 +471,7 @@ struct ParamCache {
 struct Plugin {
     clap_plugin clapPlugin {};
     cab::BridgeInstance* bridge = nullptr;
+    std::string vmTempDir; /* macOS: per-instance VM temp dir to remove */
     cab::BridgeInfo info;
     std::vector<ParamCache> params;
     /* Lazily built display-text -> value maps, for plug-ins that cannot
@@ -341,7 +501,7 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
     self->bridge = nullptr;
     std::string guestPath;
     try {
-        self->bridge = makeBridge(guestPath);
+        self->bridge = makeBridge(guestPath, self->vmTempDir);
     } catch (const std::exception& e) {
         /* memfd/fork/resource failures must not escape into the DAW. */
         fprintf(stderr, "clap-arm64-bridge: cannot start the bridge process: %s\n", e.what());
@@ -352,6 +512,8 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
                 guestPath.c_str());
         delete self->bridge;
         self->bridge = nullptr;
+        removeVmTemp(self->vmTempDir);
+        self->vmTempDir.clear();
         return false;
     }
     self->params.resize((size_t)self->info.numParams);
@@ -378,6 +540,7 @@ void CLAP_ABI pluginDestroy(const clap_plugin* plugin)
         self->bridge->close();
         delete self->bridge;
     }
+    removeVmTemp(self->vmTempDir);
     delete self;
 }
 
@@ -1028,6 +1191,7 @@ const clap_plugin_preset_load presetLoadExt = { presetLoadFromLocation };
 struct PresetProvider {
     const clap_preset_discovery_indexer* indexer = nullptr;
     cab::BridgeInstance* bridge = nullptr;
+    std::string vmTempDir; /* macOS: per-instance VM temp dir to remove */
     cab::BridgeInfo info;
     bool opened = false;
 
@@ -1037,7 +1201,7 @@ struct PresetProvider {
         if (g_settings.pluginPath.empty()) return false;
         std::string guestPath;
         try {
-            bridge = makeBridge(guestPath);
+            bridge = makeBridge(guestPath, vmTempDir);
         } catch (const std::exception&) {
             bridge = nullptr;
             return false;
@@ -1045,6 +1209,8 @@ struct PresetProvider {
         if (!bridge->open(guestPath, info)) {
             delete bridge;
             bridge = nullptr;
+            removeVmTemp(vmTempDir);
+            vmTempDir.clear();
             return false;
         }
         opened = true;
@@ -1072,6 +1238,7 @@ void CLAP_ABI providerDestroy(const clap_preset_discovery_provider* provider)
         self->bridge->close();
         delete self->bridge;
     }
+    removeVmTemp(self->vmTempDir);
     delete self;
     delete provider;
 }
@@ -1211,9 +1378,18 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     if (g_initCount++ > 0)
         return true;
     Settings s;
-    /* Sidecar next to this .clap: <name>.clap.conf (written by cab-manager). */
-    if (pluginPath && *pluginPath)
-        loadSidecar(std::string(pluginPath) + ".conf", s);
+    /* Sidecar next to this .clap: <name>.clap.conf (written by cab-manager).
+     * On macOS the host passes the Mach-O inside the bundle
+     * (.../Name.clap/Contents/MacOS/Name); cab-manager writes the sidecar
+     * next to the bundle, so also try <bundle>.clap.conf there. */
+    if (pluginPath && *pluginPath) {
+        std::string path = pluginPath;
+        if (!loadSidecar(path + ".conf", s)) {
+            size_t marker = path.find(".clap/Contents/MacOS/");
+            if (marker != std::string::npos)
+                loadSidecar(path.substr(0, marker + 5) + ".conf", s);
+        }
+    }
     /* Environment overrides the sidecar (keeps the test setup file-free). */
     applyEnv("CAB_PLUGIN", s.pluginPath);
     applyEnv("CAB_QEMU", s.qemu);
