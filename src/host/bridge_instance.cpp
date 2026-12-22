@@ -1,0 +1,446 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later
+ * clap-arm64-bridge -- run aarch64 VST2 plug-ins on a foreign-arch host.
+ *
+ * The native (x86_64) side of the bridge: creates the shared memfd,
+ * forks the qemu-user bridge process and runs command round trips
+ * over the protocol in bridge_protocol.h. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "bridge_instance.h"
+
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "bridge_protocol.h"
+#include "bridge_sync.h"
+
+namespace cab {
+
+/* Resolves the qemu-user binary: an explicit path is used as-is; a bare
+ * name is searched in PATH, falling back to the -static variant
+ * (qemu-user-static ships qemu-aarch64-static, not qemu-aarch64). */
+static std::string resolveQemu(const std::string& qemu)
+{
+    if (qemu.find('/') != std::string::npos)
+        return qemu;
+    const char* path = getenv("PATH");
+    std::string dirs = path ? path : "/usr/local/bin:/usr/bin:/bin";
+    const std::string names[2] = { qemu, qemu + "-static" };
+    size_t start = 0;
+    for (;;) {
+        size_t colon = dirs.find(':', start);
+        std::string dir = dirs.substr(start, colon == std::string::npos ? colon : colon - start);
+        for (const std::string& name : names) {
+            std::string cand = dir + "/" + name;
+            if (access(cand.c_str(), X_OK) == 0)
+                return cand;
+        }
+        if (colon == std::string::npos)
+            break;
+        start = colon + 1;
+    }
+    return qemu; /* not found: let execlp fail and the child exit */
+}
+
+struct BridgeInstance::Impl {
+    std::string qemu, sysroot, bridgeBin;
+    int fd = -1;
+    BridgeShared* sh = nullptr;
+    pid_t pid = -1;
+    bool opened = false;
+    BridgeInfo info;
+    uint32_t nextRequest = 0;
+    std::mutex lock;
+
+    Impl(const std::string& q, const std::string& s, const std::string& b)
+        : qemu(resolveQemu(q)), sysroot(s), bridgeBin(b)
+    {
+        fd = memfd_create("cab-bridge", MFD_CLOEXEC);
+        if (fd < 0)
+            throw std::runtime_error(std::string("memfd_create: ") + strerror(errno));
+        try {
+            if (ftruncate(fd, (off_t)sizeof(BridgeShared)) != 0)
+                throw std::runtime_error(std::string("ftruncate: ") + strerror(errno));
+            void* map = mmap(nullptr, sizeof(BridgeShared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (map == MAP_FAILED)
+                throw std::runtime_error(std::string("mmap: ") + strerror(errno));
+            sh = static_cast<BridgeShared*>(map);
+            memset(sh, 0, sizeof(BridgeShared));
+            sh->magic = BRIDGE_MAGIC;
+        } catch (...) {
+            if (sh) munmap(sh, sizeof(BridgeShared));
+            ::close(fd);
+            fd = -1;
+            throw;
+        }
+
+        pid = fork();
+        if (pid < 0) {
+            munmap(sh, sizeof(BridgeShared));
+            ::close(fd);
+            fd = -1;
+            sh = nullptr;
+            throw std::runtime_error(std::string("fork: ") + strerror(errno));
+        }
+        if (pid == 0) {
+            /* Child: become the qemu-user bridge process. The memfd is
+             * close-on-exec so no other instance's descriptor leaks into
+             * this child; clear the flag only on our own descriptor. */
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            fcntl(fd, F_SETFD, 0);
+            std::string fdStr = std::to_string(fd);
+            execlp(qemu.c_str(), qemu.c_str(), "-L", sysroot.c_str(),
+                   bridgeBin.c_str(), fdStr.c_str(), (char*)nullptr);
+            _exit(127);
+        }
+    }
+
+    ~Impl()
+    {
+        closeLocked();
+        if (sh) munmap(sh, sizeof(BridgeShared));
+        if (fd >= 0) ::close(fd);
+    }
+
+    bool childDead()
+    {
+        if (pid <= 0) return true;
+        int status;
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+            pid = -1;
+            return true;
+        }
+        return false;
+    }
+
+    /* One command round trip; the caller holds the lock and has
+     * already written the command's arguments into the shared block.
+     * Returns false when the bridge process died. */
+    bool command(uint32_t cmd, int timeoutMs = 5000)
+    {
+        sh->command = cmd;
+        uint32_t req = ++nextRequest;
+        __atomic_store_n(&sh->request, req, __ATOMIC_RELEASE);
+        bridge_futex_wake(&sh->request);
+        for (int waited = 0; waited < timeoutMs; waited += 10) {
+            uint32_t reply = __atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE);
+            if (reply == req)
+                return true;
+            if (childDead()) {
+                opened = false;
+                return false;
+            }
+            /* FUTEX_WAIT blocks while the word equals the expected
+             * value, so wait on the value we just read, not on the
+             * one we are waiting for. */
+            bridge_futex_wait(&sh->reply, reply, 10);
+        }
+        if (__atomic_load_n(&sh->reply, __ATOMIC_ACQUIRE) == req)
+            return true;
+        /* Timed out: the child may still be executing the command and
+         * would corrupt the shared block when the next command reuses
+         * it. Kill the child; the instance is dead from here on. */
+        if (pid > 0) {
+            kill(pid, SIGKILL);
+            int status;
+            waitpid(pid, &status, 0);
+            pid = -1;
+        }
+        opened = false;
+        return false;
+    }
+
+    void closeLocked()
+    {
+        if (opened) {
+            command(BRIDGE_CMD_CLOSE, 1000);
+            opened = false;
+        }
+        if (pid > 0) {
+            int status;
+            for (int i = 0; i < 100 && pid > 0; i++) {
+                if (waitpid(pid, &status, WNOHANG) == pid) { pid = -1; break; }
+                usleep(10000);
+            }
+            if (pid > 0) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                pid = -1;
+            }
+        }
+    }
+};
+
+BridgeInstance::BridgeInstance(const std::string& qemu, const std::string& sysroot,
+                               const std::string& bridgeBin)
+    : impl_(new Impl(qemu, sysroot, bridgeBin))
+{
+}
+
+BridgeInstance::~BridgeInstance() = default;
+
+bool BridgeInstance::isOpen() const
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    return impl_->opened;
+}
+
+bool BridgeInstance::open(const std::string& pluginPath, BridgeInfo& out)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (im.opened || pluginPath.size() >= BRIDGE_MAX_TEXT)
+        return false;
+    memset(im.sh->text, 0, BRIDGE_MAX_TEXT);
+    memcpy(im.sh->text, pluginPath.c_str(), pluginPath.size());
+    if (!im.command(BRIDGE_CMD_OPEN) || im.sh->result != 0)
+        return false;
+    im.info.numParams = im.sh->i0;
+    im.info.numInputs = im.sh->i1;
+    im.info.numOutputs = im.sh->i2;
+    im.info.uniqueId = im.sh->i3;
+    im.info.numPrograms = im.sh->i4;
+    im.info.initialDelay = im.sh->i5;
+    im.info.name = im.sh->text;
+    im.opened = true;
+    out = im.info;
+    return true;
+}
+
+bool BridgeInstance::setRateAndBlock(float sampleRate, int32_t maxBlockSize)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->f0 = sampleRate;
+    im.sh->i0 = maxBlockSize;
+    return im.command(BRIDGE_CMD_SET_RATE_BLOCK);
+}
+
+bool BridgeInstance::setMains(bool on)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->i0 = on ? 1 : 0;
+    return im.command(BRIDGE_CMD_MAINS);
+}
+
+void BridgeInstance::process(const float* const* inputs, float* const* outputs, int32_t frames,
+                             const MidiEvent* events, int32_t numEvents,
+                             bool playing, double ppqPos, bool ppqValid, double tempo,
+                             double songSeconds)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    const int32_t nich = im.info.numInputs < BRIDGE_MAX_CHANNELS ? im.info.numInputs : BRIDGE_MAX_CHANNELS;
+    const int32_t noch = im.info.numOutputs < BRIDGE_MAX_CHANNELS ? im.info.numOutputs : BRIDGE_MAX_CHANNELS;
+    if (frames <= 0 || frames > BRIDGE_MAX_FRAMES)
+        return;
+    if (!im.opened) {
+        /* Dead bridge: leave silence, not the host's stale buffer content. */
+        for (int32_t c = 0; c < noch; c++)
+            if (outputs && outputs[c])
+                memset(outputs[c], 0, sizeof(float) * (size_t)frames);
+        return;
+    }
+    for (int32_t c = 0; c < nich; c++) {
+        if (inputs && inputs[c])
+            memcpy(im.sh->inputs[c], inputs[c], sizeof(float) * (size_t)frames);
+        else
+            memset(im.sh->inputs[c], 0, sizeof(float) * (size_t)frames);
+    }
+    /* Zero the outputs so a silent plug-in leaves silence, not stale audio. */
+    for (int32_t c = 0; c < noch; c++)
+        memset(im.sh->outputs[c], 0, sizeof(float) * (size_t)frames);
+    int32_t n = numEvents < BRIDGE_MAX_EVENTS ? numEvents : BRIDGE_MAX_EVENTS;
+    for (int32_t k = 0; k < n; k++) {
+        im.sh->events[k].deltaFrames = events[k].deltaFrames;
+        memcpy(im.sh->events[k].data, events[k].data, 4);
+    }
+    im.sh->frames = (uint32_t)frames;
+    im.sh->numEvents = (uint32_t)n;
+    im.sh->i1 = playing ? 1 : 0;
+    im.sh->d0 = ppqPos;
+    im.sh->i3 = ppqValid ? 1 : 0;
+    im.sh->d1 = tempo;
+    /* NaN songSeconds = no seconds timeline; negative values are valid
+     * positions and must reach the plug-in. */
+    im.sh->i2 = std::isnan(songSeconds) ? 0 : 1;
+    im.sh->d2 = std::isnan(songSeconds) ? 0.0 : songSeconds;
+    if (!im.command(BRIDGE_CMD_PROCESS, 2000)) {
+        /* Timeout (command() killed the child) or death: silence this
+         * block; the instance is dead. */
+        im.opened = false;
+        for (int32_t c = 0; c < noch; c++)
+            if (outputs && outputs[c])
+                memset(outputs[c], 0, sizeof(float) * (size_t)frames);
+        return;
+    }
+    for (int32_t c = 0; c < noch; c++)
+        if (outputs && outputs[c])
+            memcpy(outputs[c], im.sh->outputs[c], sizeof(float) * (size_t)frames);
+}
+
+float BridgeInstance::getParam(int32_t index)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return 0.0f;
+    im.sh->i0 = index;
+    if (!im.command(BRIDGE_CMD_GET_PARAM) || im.sh->result != 0)
+        return 0.0f;
+    return im.sh->f0;
+}
+
+bool BridgeInstance::setParam(int32_t index, float value)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->i0 = index;
+    im.sh->f0 = value;
+    return im.command(BRIDGE_CMD_SET_PARAM);
+}
+
+std::string BridgeInstance::paramText(int32_t index, int which)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return {};
+    static const uint32_t cmds[3] = { BRIDGE_CMD_PARAM_NAME, BRIDGE_CMD_PARAM_LABEL, BRIDGE_CMD_PARAM_DISPLAY };
+    im.sh->i0 = index;
+    if (!im.command(cmds[which >= 0 && which <= 2 ? which : 0]) || im.sh->result != 0)
+        return {};
+    return im.sh->text;
+}
+
+int BridgeInstance::getState(std::vector<uint8_t>& out)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return -1;
+    if (!im.command(BRIDGE_CMD_GET_STATE))
+        return -1;
+    if (im.sh->result == -1)
+        return 1; /* no chunk */
+    if (im.sh->result != 0)
+        return -1; /* oversized chunk or other failure */
+    out.assign(im.sh->data, im.sh->data + im.sh->dataSize);
+    return 0;
+}
+
+bool BridgeInstance::setState(const uint8_t* data, size_t size, int32_t chunkIndex)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened || size > BRIDGE_MAX_DATA)
+        return false;
+    memcpy(im.sh->data, data, size);
+    im.sh->dataSize = (uint32_t)size;
+    im.sh->i0 = chunkIndex;
+    return im.command(BRIDGE_CMD_SET_STATE) && im.sh->result == 0;
+}
+
+std::string BridgeInstance::programName(int32_t index)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return {};
+    im.sh->i0 = index;
+    if (!im.command(BRIDGE_CMD_PROGRAM_NAME) || im.sh->result != 0)
+        return {};
+    return im.sh->text;
+}
+
+bool BridgeInstance::setProgram(int32_t index)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->i0 = index;
+    return im.command(BRIDGE_CMD_SET_PROGRAM);
+}
+
+int32_t BridgeInstance::currentProgram()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return -1;
+    if (!im.command(BRIDGE_CMD_GET_PROGRAM))
+        return -1;
+    return im.sh->result;
+}
+
+int32_t BridgeInstance::latency()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return 0;
+    if (!im.command(BRIDGE_CMD_GET_LATENCY))
+        return 0;
+    return im.sh->result;
+}
+
+int32_t BridgeInstance::tailSize()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return 0;
+    if (!im.command(BRIDGE_CMD_TAIL_SIZE))
+        return 0;
+    return im.sh->result;
+}
+
+std::string BridgeInstance::probeParamText(int32_t index, float value, float* actualOut)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return {};
+    im.sh->i0 = index;
+    im.sh->f0 = value;
+    if (!im.command(BRIDGE_CMD_PROBE_TEXT) || im.sh->result != 0)
+        return {};
+    if (actualOut)
+        *actualOut = im.sh->f1;
+    return im.sh->text;
+}
+
+int32_t BridgeInstance::probeParamParse(int32_t index, const std::string& text,
+                                        float* parsedOut, std::string* displayOut)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened || text.size() >= BRIDGE_MAX_TEXT) return 0;
+    memset(im.sh->text, 0, BRIDGE_MAX_TEXT);
+    memcpy(im.sh->text, text.c_str(), text.size());
+    im.sh->i0 = index;
+    if (!im.command(BRIDGE_CMD_PROBE_PARSE))
+        return 0;
+    if (parsedOut)
+        *parsedOut = im.sh->f1;
+    if (displayOut)
+        *displayOut = im.sh->text;
+    return im.sh->result;
+}
+
+void BridgeInstance::close()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    impl_->closeLocked();
+}
+
+} // namespace cab

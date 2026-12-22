@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Build environment for clap-arm64-bridge: Debian bookworm with the
+# aarch64 cross toolchain and qemu-user. The repo is mounted in at run
+# time, so the image itself carries no source:
+#
+#   podman build -t localhost/clap-arm64-bridge-build -f Containerfile .
+#   podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build ./build.sh local
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      g++ \
+      gcc-aarch64-linux-gnu \
+      libc6-dev-arm64-cross \
+      qemu-user \
+ && rm -rf /var/lib/apt/lists/*

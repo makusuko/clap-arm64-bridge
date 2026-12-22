@@ -1,0 +1,1120 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later
+ * clap-arm64-bridge -- run aarch64 VST2 plug-ins on a foreign-arch host.
+ *
+ * The CLAP front-end: a native x86_64 CLAP plug-in that hosts one
+ * aarch64 VST2 plug-in in a qemu-user bridge process. The DAW sees a
+ * native CLAP; the audio runs emulated on the other side of the
+ * shared-memory protocol (bridge_protocol.h).
+ *
+ * Configuration, through environment variables (a bridged plug-in has
+ * no GUI of its own to ask for paths yet):
+ *   CAB_PLUGIN   path of the aarch64 VST2 .so to host (required)
+ *   CAB_QEMU     qemu-aarch64 binary     (default: qemu-aarch64)
+ *   CAB_SYSROOT  aarch64 library prefix  (default: /usr/aarch64-linux-gnu)
+ *   CAB_BRIDGE   bridge executable      (default: bridge_aarch64 next to this .clap) */
+#include <clap/clap.h>
+#include <clap/ext/audio-ports.h>
+#include <clap/ext/latency.h>
+#include <clap/ext/note-ports.h>
+#include <clap/ext/params.h>
+#include <clap/ext/preset-load.h>
+#include <clap/ext/state.h>
+#include <clap/ext/tail.h>
+#include <clap/factory/plugin-factory.h>
+#include <clap/factory/preset-discovery.h>
+#include <clap/fixedpoint.h>
+#include <clap/universal-plugin-id.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "bridge_instance.h"
+#include "bridge_protocol.h"
+
+namespace {
+
+std::string ownDir()
+{
+    Dl_info info {};
+    if (dladdr((void*)&ownDir, &info) && info.dli_fname) {
+        std::string p = info.dli_fname;
+        size_t slash = p.find_last_of('/');
+        if (slash != std::string::npos)
+            return p.substr(0, slash);
+    }
+    return ".";
+}
+
+/* Per-install configuration. A copied .clap (one per installed plug-in,
+ * see tools/cab_manager.py) reads a sidecar file next to itself,
+ * `<name>.clap.conf`, with `key = value` lines:
+ *
+ *   plugin = /abs/path/to/plugin.aarch64.so   (required)
+ *   bridge = /abs/path/to/bridge_aarch64
+ *   sysroot = /abs/path/to/aarch64/sysroot
+ *   qemu = qemu-aarch64
+ *   uid = 54365736            (the plug-in's real VST2 uniqueId, hex; makes
+ *                              the CLAP plug-in id match the MPC identity so
+ *                              projects transfer)
+ *   id = catalog-id           (fallback id suffix when uid is absent)
+ *   name = Display Name      (overrides the CLAP plug-in name)
+ *
+ * The CAB_* environment variables override the sidecar, which keeps the
+ * single-plug-in test setup working without any files. */
+struct Settings {
+    std::string pluginPath, qemu, sysroot, bridgeBin, uid, id, name;
+};
+
+static Settings g_settings;
+static int g_initCount = 0;
+
+static std::string trim(const std::string& s)
+{
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+static bool loadSidecar(const std::string& path, Settings& out)
+{
+    std::ifstream in(path);
+    if (!in)
+        return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t hash = line.find('#');
+        if (hash != std::string::npos)
+            line.resize(hash);
+        size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string key = trim(line.substr(0, eq));
+        std::string val = trim(line.substr(eq + 1));
+        if (key == "plugin") out.pluginPath = val;
+        else if (key == "bridge") out.bridgeBin = val;
+        else if (key == "sysroot") out.sysroot = val;
+        else if (key == "qemu") out.qemu = val;
+        else if (key == "uid") out.uid = val;
+        else if (key == "id") out.id = val;
+        else if (key == "name") out.name = val;
+    }
+    return true;
+}
+
+static void applyEnv(const char* name, std::string& field)
+{
+    const char* v = getenv(name);
+    if (v && *v)
+        field = v;
+}
+
+const char* const pluginFeatures[] = {
+    CLAP_PLUGIN_FEATURE_AUDIO_EFFECT,
+    CLAP_PLUGIN_FEATURE_INSTRUMENT,
+    nullptr
+};
+
+/* The descriptor is filled in entryInit: a sidecar with an `id` makes each
+ * installed copy of the .clap a distinct CLAP plug-in for the DAW. */
+static clap_plugin_descriptor g_descriptor {};
+static std::string g_descriptorId, g_descriptorName;
+static std::string g_idSuffix;          // uid or catalog id, "" for the generic front-end
+static std::string g_presetLocation;   // PLUGIN-kind location URI for preset discovery/load
+static std::string g_presetLocationName;
+static std::string g_providerId, g_providerName;
+static clap_preset_discovery_provider_descriptor g_providerDescriptor {};
+
+static void initDescriptor()
+{
+    /* The CLAP id carries the plug-in's real VST2 uid when known, so the
+     * host plug-in keeps the MPC plug-in's identity across projects. */
+    g_idSuffix = !g_settings.uid.empty() ? g_settings.uid : g_settings.id;
+    g_descriptorId = g_idSuffix.empty() ? "dev.clap-arm64-bridge"
+                                        : "dev.clap-arm64-bridge." + g_idSuffix;
+    g_descriptorName = !g_settings.name.empty() ? g_settings.name
+                       : !g_settings.id.empty()  ? g_settings.id
+                                                 : "clap-arm64-bridge";
+    g_descriptor.clap_version = CLAP_VERSION;
+    g_descriptor.id = g_descriptorId.c_str();
+    g_descriptor.name = g_descriptorName.c_str();
+    g_descriptor.vendor = "clap-arm64-bridge";
+    g_descriptor.url = "";
+    g_descriptor.manual_url = "";
+    g_descriptor.support_url = "";
+    g_descriptor.version = "0.5.0";
+    g_descriptor.description = "Hosts one aarch64 VST2 plug-in in a qemu-user bridge process";
+    g_descriptor.features = pluginFeatures;
+
+    /* Presets: the plug-in's VST2 programs, exposed through a PLUGIN-kind
+     * discovery location and clap.preset-load. */
+    g_presetLocation = "clap-arm64-bridge://presets/" + (g_idSuffix.empty() ? "default" : g_idSuffix);
+    g_presetLocationName = g_descriptorName + " programs";
+    g_providerId = g_descriptorId + ".presets";
+    g_providerName = g_descriptorName + " presets";
+    g_providerDescriptor.clap_version = CLAP_VERSION;
+    g_providerDescriptor.id = g_providerId.c_str();
+    g_providerDescriptor.name = g_providerName.c_str();
+    g_providerDescriptor.vendor = "clap-arm64-bridge";
+}
+
+struct ParamCache {
+    std::string name;
+    float defaultValue = 0.0f;
+};
+
+struct Plugin {
+    clap_plugin clapPlugin {};
+    cab::BridgeInstance* bridge = nullptr;
+    cab::BridgeInfo info;
+    std::vector<ParamCache> params;
+    /* Lazily built display-text -> value maps, for plug-ins that cannot
+     * parse their own enum texts (effString2Parameter returns 0). */
+    std::vector<std::map<std::string, double>> textMaps;
+    std::vector<bool> textMapsRefined;
+    bool activated = false;
+    bool processing = false;
+    const clap_host* host = nullptr;
+    bool rescanPending = false;
+    /* Notes we emitted note-ons for: wildcard note-off expansion (CLAP
+     * -1 channel/key/note_id) and reset(). Bounded; oldest dropped. */
+    struct ActiveNote { int channel, key, noteId; };
+    std::vector<ActiveNote> activeNotes;
+    bool resetPending = false;
+
+    static Plugin* self(const clap_plugin* p) { return static_cast<Plugin*>(p->plugin_data); }
+};
+
+bool CLAP_ABI pluginInit(const clap_plugin* plugin)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (g_settings.pluginPath.empty()) {
+        fprintf(stderr, "clap-arm64-bridge: no plug-in configured (set CAB_PLUGIN or write a <name>.clap.conf sidecar)\n");
+        return false;
+    }
+    self->bridge = nullptr;
+    try {
+        self->bridge = new cab::BridgeInstance(g_settings.qemu, g_settings.sysroot, g_settings.bridgeBin);
+    } catch (const std::exception& e) {
+        /* memfd/fork/resource failures must not escape into the DAW. */
+        fprintf(stderr, "clap-arm64-bridge: cannot start the bridge process: %s\n", e.what());
+        return false;
+    }
+    if (!self->bridge->open(g_settings.pluginPath, self->info)) {
+        fprintf(stderr, "clap-arm64-bridge: failed to open %s through the bridge\n",
+                g_settings.pluginPath.c_str());
+        delete self->bridge;
+        self->bridge = nullptr;
+        return false;
+    }
+    self->params.resize((size_t)self->info.numParams);
+    self->textMaps.resize((size_t)self->info.numParams);
+    self->textMapsRefined.resize((size_t)self->info.numParams, false);
+    for (size_t i = 0; i < self->params.size(); i++) {
+        self->params[i].name = self->bridge->paramText((int32_t)i, 0);
+        self->params[i].defaultValue = self->bridge->getParam((int32_t)i);
+    }
+    if (!g_settings.uid.empty()) {
+        uint32_t want = (uint32_t)strtoul(g_settings.uid.c_str(), nullptr, 16);
+        if ((uint32_t)self->info.uniqueId != want)
+            fprintf(stderr, "clap-arm64-bridge: warning: sidecar uid %s but %s reports uniqueId %08x\n",
+                    g_settings.uid.c_str(), g_settings.pluginPath.c_str(),
+                    (uint32_t)self->info.uniqueId);
+    }
+    return true;
+}
+
+void CLAP_ABI pluginDestroy(const clap_plugin* plugin)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (self->bridge) {
+        self->bridge->close();
+        delete self->bridge;
+    }
+    delete self;
+}
+
+bool CLAP_ABI pluginActivate(const clap_plugin* plugin, double sampleRate,
+                             uint32_t minFrames, uint32_t maxFrames)
+{
+    Plugin* self = Plugin::self(plugin);
+    (void)minFrames;
+    if (!self->bridge) return false;
+    if (maxFrames > BRIDGE_MAX_FRAMES) {
+        /* Activation commits to the negotiated range; processing cannot
+         * honor larger blocks, so refuse instead of truncating audio. */
+        fprintf(stderr, "clap-arm64-bridge: host block size %u exceeds the %d-frame limit\n",
+                maxFrames, BRIDGE_MAX_FRAMES);
+        return false;
+    }
+    if (!self->bridge->setRateAndBlock((float)sampleRate, (int32_t)maxFrames)) {
+        fprintf(stderr, "clap-arm64-bridge: rate/block setup failed (bridge dead?)\n");
+        return false;
+    }
+    /* Resume here, not in start_processing: JUCE-style plug-ins finalize
+     * initialDelay during resume, and CLAP requires the latency to be
+     * final and constant while active -- the host may query it right
+     * after activate(). Suspension pairs with deactivate(). */
+    if (!self->bridge->setMains(true)) {
+        fprintf(stderr, "clap-arm64-bridge: resume failed (bridge dead?)\n");
+        return false;
+    }
+    int32_t latency = self->bridge->latency();
+    if (latency >= 0)
+        self->info.initialDelay = latency;
+    self->activated = true;
+    return true;
+}
+
+void CLAP_ABI pluginDeactivate(const clap_plugin* plugin)
+{
+    Plugin* self = Plugin::self(plugin);
+    self->activated = false;
+    self->processing = false;
+    if (self->bridge) self->bridge->setMains(false);
+}
+
+bool CLAP_ABI pluginStartProcessing(const clap_plugin* plugin)
+{
+    /* VST resume/suspend is paired with activate/deactivate (see
+     * pluginActivate); start/stop only track the CLAP processing state. */
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge || !self->activated) return false;
+    self->processing = true;
+    return true;
+}
+
+void CLAP_ABI pluginStopProcessing(const clap_plugin* plugin)
+{
+    Plugin::self(plugin)->processing = false;
+}
+
+void CLAP_ABI pluginReset(const clap_plugin* plugin)
+{
+    Plugin* self = Plugin::self(plugin);
+    /* CLAP reset: clear processing state, kill voices, keep parameters.
+     * VST2 has no reset opcode; the closest is a suspend/resume cycle,
+     * which makes plug-ins release and re-prepare their DSP state
+     * (delay/reverb buffers included). */
+    if (self->activated && self->bridge && self->bridge->isOpen()) {
+        self->bridge->setMains(false);
+        if (self->bridge->setMains(true)) {
+            int32_t latency = self->bridge->latency();
+            if (latency >= 0)
+                self->info.initialDelay = latency;
+        }
+    }
+    /* Note-offs + all-notes-off go out with the next process call
+     * (events only travel with process). */
+    self->resetPending = true;
+}
+
+/* Records (or forgets) a note we emitted, for wildcard note-off
+ * expansion and reset(). Matching follows CLAP: channel, key and
+ * note_id, where -1 on either side means unspecified. */
+static void trackNote(Plugin* self, int channel, int key, int noteId, bool on)
+{
+    auto& v = self->activeNotes;
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        if (it->channel == channel && it->key == key &&
+            (noteId < 0 || it->noteId < 0 || it->noteId == noteId)) {
+            if (!on) v.erase(it);
+            return;
+        }
+    }
+    if (on) {
+        if (v.size() >= 128) v.erase(v.begin());
+        v.push_back({channel, key, noteId});
+    }
+}
+
+clap_process_status CLAP_ABI pluginProcess(const clap_plugin* plugin, const clap_process* process)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge || !self->activated)
+        return CLAP_PROCESS_ERROR;
+
+    uint32_t frames = process->frames_count;
+    if (frames > BRIDGE_MAX_FRAMES)
+        /* activate() refuses such blocks; a non-conforming host must
+         * get an error, never silently truncated audio. */
+        return CLAP_PROCESS_ERROR;
+
+    const float* inPtrs[BRIDGE_MAX_CHANNELS] = {};
+    float* outPtrs[BRIDGE_MAX_CHANNELS] = {};
+    if (process->audio_inputs_count > 0 && process->audio_inputs[0].data32) {
+        uint32_t n = std::min<uint32_t>(process->audio_inputs[0].channel_count, BRIDGE_MAX_CHANNELS);
+        for (uint32_t c = 0; c < n; c++)
+            inPtrs[c] = process->audio_inputs[0].data32[c];
+    }
+    if (process->audio_outputs_count > 0 && process->audio_outputs[0].data32) {
+        uint32_t n = std::min<uint32_t>(process->audio_outputs[0].channel_count, BRIDGE_MAX_CHANNELS);
+        for (uint32_t c = 0; c < n; c++)
+            outPtrs[c] = process->audio_outputs[0].data32[c];
+    }
+
+    cab::MidiEvent midi[BRIDGE_MAX_EVENTS];
+    int nm = 0;
+    /* reset(): release every active note at the top of this block, then
+     * all-notes-off (CC 123) on every channel -- the latter also silences
+     * voices started through raw MIDI events, which are not tracked.
+     * VST2 has no buffer-reset opcode, so delay/reverb tails are
+     * plug-in-side. */
+    if (self->resetPending) {
+        self->resetPending = false;
+        for (auto& nt : self->activeNotes) {
+            if (nm >= BRIDGE_MAX_EVENTS) break;
+            midi[nm].deltaFrames = 0;
+            midi[nm].data[0] = (uint8_t)(0x80 | (nt.channel & 0x0F));
+            midi[nm].data[1] = (uint8_t)nt.key;
+            midi[nm].data[2] = 64;
+            midi[nm].data[3] = 0;
+            nm++;
+        }
+        self->activeNotes.clear();
+        for (int ch = 0; ch < 16 && nm < BRIDGE_MAX_EVENTS; ch++) {
+            midi[nm].deltaFrames = 0;
+            midi[nm].data[0] = (uint8_t)(0xB0 | ch);
+            midi[nm].data[1] = 123;
+            midi[nm].data[2] = 0;
+            midi[nm].data[3] = 0;
+            nm++;
+        }
+    }
+    const clap_input_events* evs = process->in_events;
+    uint32_t ne = evs ? evs->size(evs) : 0;
+    /* Iterate ALL events: only the MIDI branches consume event slots, so
+     * a full MIDI array must not drop parameter events. */
+    for (uint32_t i = 0; i < ne; i++) {
+        const clap_event_header* h = evs->get(evs, i);
+        if (!h || h->space_id != CLAP_CORE_EVENT_SPACE_ID)
+            continue;
+        if (h->type == CLAP_EVENT_NOTE_ON || h->type == CLAP_EVENT_NOTE_OFF || h->type == CLAP_EVENT_NOTE_CHOKE) {
+            const clap_event_note* note = reinterpret_cast<const clap_event_note*>(h);
+            /* Classify by event type: a CLAP NOTE_ON stays a MIDI note-on
+             * even at velocity 0 (MIDI velocity is clamped to 1..127 so it
+             * cannot round down to a note-off at the receiver). CLAP uses
+             * -1 channel/key/note_id as "any": expand wildcard
+             * terminations to one note-off per matching active note.
+             * Tracking follows emission: a note that did not fit the MIDI
+             * array is not tracked as delivered. */
+            const bool on = h->type == CLAP_EVENT_NOTE_ON;
+            if (on) {
+                int ch = note->channel >= 0 ? note->channel : 0;
+                int key = note->key >= 0 ? note->key : 60;
+                if (nm < BRIDGE_MAX_EVENTS) {
+                    int vel = (int)std::lround((float)note->velocity * 127.0f);
+                    if (vel < 1) vel = 1;
+                    if (vel > 127) vel = 127;
+                    midi[nm].deltaFrames = (int32_t)h->time;
+                    midi[nm].data[0] = (uint8_t)(0x90 | (ch & 0x0F));
+                    midi[nm].data[1] = (uint8_t)key;
+                    midi[nm].data[2] = (uint8_t)vel;
+                    midi[nm].data[3] = 0;
+                    nm++;
+                    trackNote(self, ch, key, note->note_id, true);
+                }
+            } else if (note->channel >= 0 && note->key >= 0) {
+                /* A MIDI note-off carries no note id: emit only when no
+                 * tracked note on this channel/key contradicts the
+                 * event's note_id, so a delayed off cannot release a
+                 * newer note that reused the same key. */
+                bool contradicted = false;
+                for (auto& t : self->activeNotes) {
+                    if (t.channel == note->channel && t.key == note->key &&
+                        t.noteId >= 0 && note->note_id >= 0 && t.noteId != note->note_id) {
+                        contradicted = true;
+                        break;
+                    }
+                }
+                if (!contradicted && nm < BRIDGE_MAX_EVENTS) {
+                    midi[nm].deltaFrames = (int32_t)h->time;
+                    midi[nm].data[0] = (uint8_t)(0x80 | (note->channel & 0x0F));
+                    midi[nm].data[1] = (uint8_t)note->key;
+                    midi[nm].data[2] = 64;
+                    midi[nm].data[3] = 0;
+                    nm++;
+                    trackNote(self, note->channel, note->key, note->note_id, false);
+                }
+            } else {
+                for (auto it = self->activeNotes.begin();
+                     it != self->activeNotes.end() && nm < BRIDGE_MAX_EVENTS;) {
+                    bool chMatch = note->channel < 0 || note->channel == it->channel;
+                    bool keyMatch = note->key < 0 || note->key == it->key;
+                    bool idMatch = note->note_id < 0 || it->noteId < 0 || note->note_id == it->noteId;
+                    if (chMatch && keyMatch && idMatch) {
+                        midi[nm].deltaFrames = (int32_t)h->time;
+                        midi[nm].data[0] = (uint8_t)(0x80 | (it->channel & 0x0F));
+                        midi[nm].data[1] = (uint8_t)it->key;
+                        midi[nm].data[2] = 64;
+                        midi[nm].data[3] = 0;
+                        nm++;
+                        it = self->activeNotes.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        } else if (h->type == CLAP_EVENT_MIDI) {
+            if (nm < BRIDGE_MAX_EVENTS) {
+                const clap_event_midi* m = reinterpret_cast<const clap_event_midi*>(h);
+                midi[nm].deltaFrames = (int32_t)h->time;
+                memcpy(midi[nm].data, m->data, 3);
+                midi[nm].data[3] = 0;
+                nm++;
+            }
+        } else if (h->type == CLAP_EVENT_PARAM_VALUE) {
+            /* Applied at the top of the block, not sample-accurately. */
+            const clap_event_param_value* pv = reinterpret_cast<const clap_event_param_value*>(h);
+            if (pv->param_id < self->params.size())
+                self->bridge->setParam((int32_t)pv->param_id, (float)pv->value);
+        }
+    }
+
+    bool playing = false, beatsValid = false;
+    double ppq = 0.0, tempo = 120.0;
+    double seconds = std::numeric_limits<double>::quiet_NaN(); /* no timeline */
+    if (process->transport) {
+        playing = (process->transport->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
+        if (process->transport->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) {
+            /* clap_beattime is fixed-point: CLAP_BEATTIME_FACTOR per beat. */
+            ppq = (double)process->transport->song_pos_beats / (double)CLAP_BEATTIME_FACTOR;
+            beatsValid = true;
+        }
+        if (process->transport->flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
+            /* clap_sectime is fixed-point: CLAP_SECTIME_FACTOR per second.
+             * Negative positions (pre-roll, seeks before zero) are valid. */
+            seconds = (double)process->transport->song_pos_seconds / (double)CLAP_SECTIME_FACTOR;
+        if (process->transport->flags & CLAP_TRANSPORT_HAS_TEMPO)
+            tempo = process->transport->tempo;
+    }
+
+    self->bridge->process(inPtrs, outPtrs, (int32_t)frames, midi, nm, playing, ppq, beatsValid,
+                          tempo, seconds);
+    /* Check after the call: the process command itself may have killed the
+     * bridge (timeout); process() zeroes the outputs in that case. */
+    return self->bridge->isOpen() ? CLAP_PROCESS_CONTINUE : CLAP_PROCESS_ERROR;
+}
+
+/* ---- clap.params ---- */
+
+uint32_t CLAP_ABI paramsCount(const clap_plugin* plugin)
+{
+    return (uint32_t)Plugin::self(plugin)->params.size();
+}
+
+bool CLAP_ABI paramsGetInfo(const clap_plugin* plugin, uint32_t index, clap_param_info* info)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (index >= self->params.size())
+        return false;
+    memset(info, 0, sizeof(*info));
+    info->id = index;
+    info->flags = CLAP_PARAM_IS_AUTOMATABLE;
+    snprintf(info->name, CLAP_NAME_SIZE, "%s", self->params[index].name.c_str());
+    info->min_value = 0.0;
+    info->max_value = 1.0;
+    info->default_value = self->params[index].defaultValue;
+    return true;
+}
+
+bool CLAP_ABI paramsGetValue(const clap_plugin* plugin, clap_id id, double* outValue)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge || id >= self->params.size())
+        return false;
+    *outValue = self->bridge->getParam((int32_t)id);
+    return true;
+}
+
+bool CLAP_ABI paramsValueToText(const clap_plugin* plugin, clap_id id, double value,
+                                char* outBuffer, uint32_t outCapacity)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge || id >= self->params.size())
+        return false;
+    /* Atomic probe: the bridge sets the value, reads the display text and
+     * the read-back value, and restores the old value inside one command,
+     * so automation and processing cannot interleave. */
+    float actual = 0.0f;
+    std::string text = self->bridge->probeParamText((int32_t)id, (float)value, &actual);
+    snprintf(outBuffer, outCapacity, "%s", text.c_str());
+    return true;
+}
+
+/* Samples a parameter's value range and caches display-text -> value pairs.
+ * Used when the plug-in cannot parse its own display texts (effString2Parameter
+ * returns 0, or parses in different units). The grid must be fine enough to
+ * hit every distinct display text (note-number params with 128 values need
+ * more than 101 samples); a miss triggers one finer rescan. */
+static void buildTextMap(Plugin* self, clap_id id, std::map<std::string, double>& map, int points)
+{
+    for (int k = 0; k <= points; k++) {
+        float v = (float)k / (float)points;
+        /* Atomic per-point probe; stepped plug-ins snap the value
+         * (set 0.25 -> actual 0.0), so store the value actually read
+         * back so value_to_text(actual) reproduces the display text. */
+        float actual = 0.0f;
+        std::string text = self->bridge->probeParamText((int32_t)id, v, &actual);
+        if (!text.empty() && map.find(text) == map.end())
+            map[text] = actual;
+    }
+}
+
+bool CLAP_ABI paramsTextToValue(const clap_plugin* plugin, clap_id id,
+                                const char* text, double* outValue)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge || id >= self->params.size() || !text)
+        return false;
+
+    /* 1. Plug-in-native parse (effString2Parameter), accepted when it
+     *    round trips back to the same display text. Atomic in the
+     *    bridge: the old value is restored inside the same command, so
+     *    intervening automation is never clobbered. Plug-in conventions
+     *    vary (display units vs normalized), so verify rather than
+     *    trust. */
+    float parsed = 0.0f;
+    std::string display;
+    if (self->bridge->probeParamParse((int32_t)id, text, &parsed, &display) != 0 &&
+        display == text) {
+        *outValue = parsed;
+        return true;
+    }
+
+    /* 2. Display-text map (cached scan of the value range); consistent by
+     *    construction, handles enum texts like "Off" the plug-in cannot
+     *    parse itself. A miss triggers one finer rescan before giving up. */
+    std::map<std::string, double>& map = self->textMaps[id];
+    if (map.empty())
+        buildTextMap(self, id, map, 256);
+    auto it = map.find(text);
+    if (it == map.end() && !self->textMapsRefined[id]) {
+        self->textMapsRefined[id] = true;
+        buildTextMap(self, id, map, 2048);
+        it = map.find(text);
+    }
+    if (it != map.end()) {
+        /* Verify the round trip before trusting the map (some plug-ins
+         * have state-dependent displays). */
+        char verify[64];
+        paramsValueToText(plugin, id, it->second, verify, sizeof verify);
+        if (strcmp(verify, text) == 0) {
+            *outValue = it->second;
+            return true;
+        }
+        /* Stale entry (the display moved, e.g. after a program change):
+         * drop it, rescan finer, and verify the replacement. */
+        map.erase(it);
+        self->textMapsRefined[id] = true;
+        buildTextMap(self, id, map, 2048);
+        it = map.find(text);
+        if (it != map.end()) {
+            paramsValueToText(plugin, id, it->second, verify, sizeof verify);
+            if (strcmp(verify, text) == 0) {
+                *outValue = it->second;
+                return true;
+            }
+            map.erase(it);
+        }
+    }
+
+    /* 3. Plain normalized number: complete, finite input only ("nan" and
+     * "0.5junk" must not parse as success). Trailing whitespace is ok. */
+    char* end = nullptr;
+    double v = strtod(text, &end);
+    if (end == text)
+        return false;
+    while (*end == ' ' || *end == '\t')
+        end++;
+    if (*end != '\0' || !std::isfinite(v))
+        return false;
+    if (v < 0.0) v = 0.0;
+    if (v > 1.0) v = 1.0;
+    *outValue = v;
+    return true;
+}
+
+void CLAP_ABI paramsFlush(const clap_plugin* plugin, const clap_input_events* in,
+                          const clap_output_events* out)
+{
+    Plugin* self = Plugin::self(plugin);
+    (void)out;
+    if (!in || !self->bridge)
+        return;
+    uint32_t n = in->size(in);
+    for (uint32_t i = 0; i < n; i++) {
+        const clap_event_header* h = in->get(in, i);
+        if (h && h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE) {
+            const clap_event_param_value* pv = reinterpret_cast<const clap_event_param_value*>(h);
+            if (pv->param_id < self->params.size())
+                self->bridge->setParam((int32_t)pv->param_id, (float)pv->value);
+        }
+    }
+}
+
+const clap_plugin_params paramsExt = {
+    paramsCount, paramsGetInfo, paramsGetValue, paramsValueToText, paramsTextToValue, paramsFlush
+};
+
+/* ---- clap.state ---- */
+
+/* Fallback state for plug-ins without a VST2 chunk: 8-byte magic, version,
+ * program index, param count, then (param id, float value) pairs.
+ * Host-internal format (little-endian, same front-end reads it back).
+ * Raw VST2 chunks stay UNWRAPPED -- byte-identity with the MPC is the
+ * point of the passthrough -- so the fallback is recognized by its magic
+ * plus strict size validation instead of an outer envelope. */
+static const uint8_t STATE_FALLBACK_MAGIC[8] = { 'C', 'A', 'B', 'P', 0, 1, 13, 10 };
+static const size_t STATE_FALLBACK_HEADER = 8 + 4 + 4 + 4; /* magic, version, program, count */
+
+bool CLAP_ABI stateSave(const clap_plugin* plugin, const clap_ostream* stream)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge)
+        return false;
+    std::vector<uint8_t> state;
+    int gs = self->bridge->getState(state);
+    if (gs != 0) {
+        /* No VST2 chunk (gs == 1): persist parameters + current program
+         * instead. Bridge failure or an oversized chunk (gs < 0) must
+         * fail the save -- a parameter-only fallback would silently drop
+         * chunk-only data such as sample assignments. */
+        if (gs < 0 || !self->bridge->isOpen())
+            return false;
+        uint32_t version = 1, count = (uint32_t)self->params.size();
+        int32_t program = self->bridge->currentProgram();
+        state.resize(STATE_FALLBACK_HEADER);
+        memcpy(state.data() + 0, STATE_FALLBACK_MAGIC, 8);
+        memcpy(state.data() + 8, &version, 4);
+        memcpy(state.data() + 12, &program, 4);
+        memcpy(state.data() + 16, &count, 4);
+        for (uint32_t i = 0; i < count; i++) {
+            float v = self->bridge->getParam((int32_t)i);
+            uint32_t id = i;
+            size_t off = state.size();
+            state.resize(off + 8);
+            memcpy(state.data() + off, &id, 4);
+            memcpy(state.data() + off + 4, &v, 4);
+        }
+        if (!self->bridge->isOpen())
+            return false; /* died mid-read: do not save partial zeros */
+    }
+    /* The stream may accept only part of a write; loop until it is all out. */
+    size_t off = 0;
+    while (off < state.size()) {
+        int64_t n = stream->write(stream, state.data() + off, state.size() - off);
+        if (n <= 0)
+            return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+bool CLAP_ABI stateLoad(const clap_plugin* plugin, const clap_istream* stream)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge)
+        return false;
+    /* Read until EOF: the stream may return only a few bytes per call. */
+    std::vector<uint8_t> state;
+    uint8_t buf[8192];
+    for (;;) {
+        int64_t n = stream->read(stream, buf, sizeof buf);
+        if (n < 0)
+            return false; /* read error, not EOF: refuse the partial state */
+        if (n == 0)
+            break;
+        state.insert(state.end(), buf, buf + n);
+        if (state.size() > BRIDGE_MAX_DATA)
+            return false;
+    }
+    if (state.size() >= STATE_FALLBACK_HEADER &&
+        memcmp(state.data(), STATE_FALLBACK_MAGIC, 8) == 0) {
+        uint32_t version, count;
+        int32_t program;
+        memcpy(&version, state.data() + 8, 4);
+        memcpy(&program, state.data() + 12, 4);
+        memcpy(&count, state.data() + 16, 4);
+        if (version == 1 && count <= self->params.size() &&
+            state.size() == STATE_FALLBACK_HEADER + (size_t)count * 8) {
+            /* Check every restore step: a dead bridge must not report a
+             * completed restore after partial progress. */
+            bool ok = true;
+            if (program >= 0 && program < self->info.numPrograms)
+                ok = self->bridge->setProgram(program) && ok;
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t id;
+                float v;
+                memcpy(&id, state.data() + STATE_FALLBACK_HEADER + i * 8, 4);
+                memcpy(&v, state.data() + STATE_FALLBACK_HEADER + i * 8 + 4, 4);
+                if (id < self->params.size())
+                    ok = self->bridge->setParam((int32_t)id, v) && ok;
+            }
+            if (!ok)
+                return false;
+            /* Values changed behind the host's back: rescan. */
+            self->rescanPending = true;
+            if (self->host)
+                self->host->request_callback(self->host);
+            return true;
+        }
+    }
+    if (state.empty())
+        return false;
+    if (!self->bridge->setState(state.data(), state.size()))
+        return false;
+    /* Loading state can change parameter values behind the host's back:
+     * ask for a main-thread callback, then request a values rescan. */
+    self->rescanPending = true;
+    if (self->host)
+        self->host->request_callback(self->host);
+    return true;
+}
+
+const clap_plugin_state stateExt = { stateSave, stateLoad };
+
+/* ---- clap.audio-ports ---- */
+
+uint32_t CLAP_ABI audioPortsCount(const clap_plugin* plugin, bool isInput)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge) return 0;
+    int32_t n = isInput ? self->info.numInputs : self->info.numOutputs;
+    return n > 0 ? 1 : 0;
+}
+
+bool CLAP_ABI audioPortsGet(const clap_plugin* plugin, uint32_t index, bool isInput,
+                            clap_audio_port_info* info)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge || index != 0) return false;
+    int32_t n = isInput ? self->info.numInputs : self->info.numOutputs;
+    if (n <= 0) return false;
+    memset(info, 0, sizeof(*info));
+    info->id = 0;
+    snprintf(info->name, CLAP_NAME_SIZE, "%s", isInput ? "Audio Input" : "Audio Output");
+    info->flags = CLAP_AUDIO_PORT_IS_MAIN;
+    info->channel_count = (uint32_t)(n < BRIDGE_MAX_CHANNELS ? n : BRIDGE_MAX_CHANNELS);
+    info->port_type = info->channel_count == 2 ? CLAP_PORT_STEREO
+                    : info->channel_count == 1 ? CLAP_PORT_MONO : nullptr;
+    info->in_place_pair = CLAP_INVALID_ID;
+    return true;
+}
+
+const clap_plugin_audio_ports audioPortsExt = { audioPortsCount, audioPortsGet };
+
+/* ---- clap.note-ports ---- */
+
+uint32_t CLAP_ABI notePortsCount(const clap_plugin*, bool isInput)
+{
+    /* One note input (instruments and sidechaining effects); VST2 MIDI
+     * out is not bridged, so no note output. */
+    return isInput ? 1 : 0;
+}
+
+bool CLAP_ABI notePortsGet(const clap_plugin*, uint32_t index, bool isInput,
+                           clap_note_port_info* info)
+{
+    if (!isInput || index != 0) return false;
+    memset(info, 0, sizeof(*info));
+    info->id = 0;
+    info->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
+    info->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+    snprintf(info->name, CLAP_NAME_SIZE, "Note Input");
+    return true;
+}
+
+const clap_plugin_note_ports notePortsExt = { notePortsCount, notePortsGet };
+
+/* ---- clap.latency / clap.tail ---- */
+
+uint32_t CLAP_ABI latencyGet(const clap_plugin* plugin)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge || self->info.initialDelay <= 0) return 0;
+    return (uint32_t)self->info.initialDelay;
+}
+
+const clap_plugin_latency latencyExt = { latencyGet };
+
+uint32_t CLAP_ABI tailGet(const clap_plugin* plugin)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge) return 0;
+    int32_t t = self->bridge->tailSize();
+    return t > 0 ? (uint32_t)t : 0;
+}
+
+const clap_plugin_tail tailExt = { tailGet };
+
+/* ---- clap.preset-load: load a VST2 program by index ---- */
+
+bool CLAP_ABI presetLoadFromLocation(const clap_plugin* plugin, uint32_t locationKind,
+                                     const char* location, const char* loadKey)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->bridge || locationKind != CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN)
+        return false;
+    /* PLUGIN kind: location is null per spec; also accept our URI form. */
+    if (location && g_presetLocation != location)
+        return false;
+    if (!loadKey)
+        return false;
+    char* end = nullptr;
+    long index = strtol(loadKey, &end, 10);
+    if (end == loadKey || *end != '\0' || index < 0 || index >= self->info.numPrograms)
+        return false;
+    if (!self->bridge->setProgram((int32_t)index))
+        return false;
+    /* A program change alters parameter values behind the host's back. */
+    self->rescanPending = true;
+    if (self->host)
+        self->host->request_callback(self->host);
+    return true;
+}
+
+const clap_plugin_preset_load presetLoadExt = { presetLoadFromLocation };
+
+/* ---- clap.preset-discovery-factory/2: enumerate the VST2 programs ---- */
+
+struct PresetProvider {
+    const clap_preset_discovery_indexer* indexer = nullptr;
+    cab::BridgeInstance* bridge = nullptr;
+    cab::BridgeInfo info;
+    bool opened = false;
+
+    bool ensureOpen()
+    {
+        if (opened) return true;
+        if (g_settings.pluginPath.empty()) return false;
+        try {
+            bridge = new cab::BridgeInstance(g_settings.qemu, g_settings.sysroot, g_settings.bridgeBin);
+        } catch (const std::exception&) {
+            bridge = nullptr;
+            return false;
+        }
+        if (!bridge->open(g_settings.pluginPath, info)) {
+            delete bridge;
+            bridge = nullptr;
+            return false;
+        }
+        opened = true;
+        return true;
+    }
+};
+
+bool CLAP_ABI providerInit(const clap_preset_discovery_provider* provider)
+{
+    PresetProvider* self = (PresetProvider*)provider->provider_data;
+    clap_preset_discovery_location loc {};
+    loc.flags = CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT;
+    loc.name = g_presetLocationName.c_str();
+    loc.kind = CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN;
+    /* PLUGIN-kind locations carry no location string: the identity is the
+     * provider itself, so location stays null. */
+    loc.location = nullptr;
+    return self->indexer->declare_location(self->indexer, &loc);
+}
+
+void CLAP_ABI providerDestroy(const clap_preset_discovery_provider* provider)
+{
+    PresetProvider* self = (PresetProvider*)provider->provider_data;
+    if (self->bridge) {
+        self->bridge->close();
+        delete self->bridge;
+    }
+    delete self;
+    delete provider;
+}
+
+bool CLAP_ABI providerGetMetadata(const clap_preset_discovery_provider* provider,
+                                  uint32_t locationKind, const char* location,
+                                  const clap_preset_discovery_metadata_receiver* receiver)
+{
+    PresetProvider* self = (PresetProvider*)provider->provider_data;
+    if (locationKind != CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN)
+        return false;
+    /* PLUGIN kind: location is null per spec; also accept our URI form. */
+    if (location && g_presetLocation != location)
+        return false;
+    if (!self->ensureOpen())
+        return false;
+    clap_universal_plugin_id upid { "clap", g_descriptorId.c_str() };
+    for (int32_t i = 0; i < self->info.numPrograms; i++) {
+        std::string name = self->bridge->programName(i);
+        std::string key = std::to_string(i);
+        if (!receiver->begin_preset(receiver, name.c_str(), key.c_str()))
+            break;
+        receiver->add_plugin_id(receiver, &upid);
+        receiver->set_flags(receiver, CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT);
+    }
+    return true;
+}
+
+const void* CLAP_ABI providerGetExtension(const clap_preset_discovery_provider*, const char*)
+{
+    return nullptr;
+}
+
+uint32_t CLAP_ABI discoveryFactoryCount(const clap_preset_discovery_factory*)
+{
+    return 1;
+}
+
+const clap_preset_discovery_provider_descriptor* CLAP_ABI
+discoveryFactoryGetDescriptor(const clap_preset_discovery_factory*, uint32_t index)
+{
+    return index == 0 ? &g_providerDescriptor : nullptr;
+}
+
+const clap_preset_discovery_provider* CLAP_ABI
+discoveryFactoryCreate(const clap_preset_discovery_factory*,
+                       const clap_preset_discovery_indexer* indexer, const char* providerId)
+{
+    if (providerId && g_providerId != providerId)
+        return nullptr;
+    PresetProvider* self = new PresetProvider();
+    self->indexer = indexer;
+    clap_preset_discovery_provider* p = new clap_preset_discovery_provider();
+    p->desc = &g_providerDescriptor;
+    p->provider_data = self;
+    p->init = providerInit;
+    p->destroy = providerDestroy;
+    p->get_metadata = providerGetMetadata;
+    p->get_extension = providerGetExtension;
+    return p;
+}
+
+const clap_preset_discovery_factory discoveryFactory = {
+    discoveryFactoryCount, discoveryFactoryGetDescriptor, discoveryFactoryCreate
+};
+
+const void* CLAP_ABI pluginGetExtension(const clap_plugin* plugin, const char* id)
+{
+    (void)plugin;
+    if (!strcmp(id, CLAP_EXT_PARAMS)) return &paramsExt;
+    if (!strcmp(id, CLAP_EXT_STATE)) return &stateExt;
+    if (!strcmp(id, CLAP_EXT_AUDIO_PORTS)) return &audioPortsExt;
+    if (!strcmp(id, CLAP_EXT_NOTE_PORTS)) return &notePortsExt;
+    if (!strcmp(id, CLAP_EXT_LATENCY)) return &latencyExt;
+    if (!strcmp(id, CLAP_EXT_TAIL)) return &tailExt;
+    if (!strcmp(id, CLAP_EXT_PRESET_LOAD) || !strcmp(id, CLAP_EXT_PRESET_LOAD_COMPAT))
+        return &presetLoadExt;
+    return nullptr;
+}
+
+void CLAP_ABI pluginOnMainThread(const clap_plugin* plugin)
+{
+    Plugin* self = Plugin::self(plugin);
+    if (!self->rescanPending || !self->host)
+        return;
+    self->rescanPending = false;
+    const clap_host_params* hp =
+        (const clap_host_params*)self->host->get_extension(self->host, CLAP_EXT_PARAMS);
+    if (hp && hp->rescan)
+        hp->rescan(self->host, CLAP_PARAM_RESCAN_VALUES);
+}
+
+/* ---- factory and entry ---- */
+
+
+uint32_t CLAP_ABI factoryGetCount(const clap_plugin_factory*)
+{
+    return 1;
+}
+
+const clap_plugin_descriptor* CLAP_ABI factoryGetDescriptor(const clap_plugin_factory*, uint32_t index)
+{
+    return index == 0 ? &g_descriptor : nullptr;
+}
+
+const clap_plugin* CLAP_ABI factoryCreatePlugin(const clap_plugin_factory*, const clap_host* host,
+                                                const char* pluginId)
+{
+    if (strcmp(pluginId, g_descriptor.id) != 0)
+        return nullptr;
+    Plugin* self = new Plugin();
+    self->host = host;
+    self->clapPlugin.desc = &g_descriptor;
+    self->clapPlugin.plugin_data = self;
+    self->clapPlugin.init = pluginInit;
+    self->clapPlugin.destroy = pluginDestroy;
+    self->clapPlugin.activate = pluginActivate;
+    self->clapPlugin.deactivate = pluginDeactivate;
+    self->clapPlugin.start_processing = pluginStartProcessing;
+    self->clapPlugin.stop_processing = pluginStopProcessing;
+    self->clapPlugin.reset = pluginReset;
+    self->clapPlugin.process = pluginProcess;
+    self->clapPlugin.get_extension = pluginGetExtension;
+    self->clapPlugin.on_main_thread = pluginOnMainThread;
+    return &self->clapPlugin;
+}
+
+const clap_plugin_factory pluginFactory = {
+    factoryGetCount, factoryGetDescriptor, factoryCreatePlugin
+};
+
+bool CLAP_ABI entryInit(const char* pluginPath)
+{
+    /* CLAP allows matched multiple init/deinit calls; stay defensive:
+     * the first init wins, later ones are no-ops until fully
+     * deinitialized, so the descriptor identity stays stable. */
+    if (g_initCount++ > 0)
+        return true;
+    Settings s;
+    /* Sidecar next to this .clap: <name>.clap.conf (written by cab-manager). */
+    if (pluginPath && *pluginPath)
+        loadSidecar(std::string(pluginPath) + ".conf", s);
+    /* Environment overrides the sidecar (keeps the test setup file-free). */
+    applyEnv("CAB_PLUGIN", s.pluginPath);
+    applyEnv("CAB_QEMU", s.qemu);
+    applyEnv("CAB_SYSROOT", s.sysroot);
+    applyEnv("CAB_BRIDGE", s.bridgeBin);
+    applyEnv("CAB_UID", s.uid);
+    applyEnv("CAB_ID", s.id);
+    applyEnv("CAB_NAME", s.name);
+    if (s.qemu.empty()) s.qemu = "qemu-aarch64";
+    if (s.sysroot.empty()) s.sysroot = "/usr/aarch64-linux-gnu";
+    if (s.bridgeBin.empty()) s.bridgeBin = ownDir() + "/bridge_aarch64";
+    g_settings = s;
+    initDescriptor();
+    return true;
+}
+
+void CLAP_ABI entryDeinit()
+{
+    if (g_initCount > 0)
+        g_initCount--;
+}
+
+const void* CLAP_ABI entryGetFactory(const char* factoryId)
+{
+    if (strcmp(factoryId, CLAP_PLUGIN_FACTORY_ID) == 0)
+        return &pluginFactory;
+    if (strcmp(factoryId, CLAP_PRESET_DISCOVERY_FACTORY_ID) == 0 ||
+        strcmp(factoryId, CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT) == 0)
+        return &discoveryFactory;
+    return nullptr;
+}
+
+} // namespace
+
+extern "C" {
+/* The visibility attribute comes from the declaration in clap/entry.h. */
+const clap_plugin_entry clap_entry = {
+    CLAP_VERSION,
+    entryInit,
+    entryDeinit,
+    entryGetFactory
+};
+}
