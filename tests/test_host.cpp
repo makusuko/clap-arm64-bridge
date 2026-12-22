@@ -9,10 +9,16 @@
  *
  * With SHM_PATH the polling transport is exercised (named shared file,
  * both sides spin) instead of the default memfd + futex transport.
- * With CAB_VM_LAUNCH set (space-separated command, e.g. qemu-system-
- * aarch64 ...), that command is exec'd instead of the qemu-user exec
- * and PLUGIN_AARCH64 is the in-guest path; the native reference check
- * is skipped. Used by tests/vm-test.sh. */
+ * With CAB_SHM_ADDR_FILE set (plus CAB_RAM_BASE, the guest RAM
+ * physical base), the RAM-backed transport is exercised: the guest
+ * writes its shared block's physical address to that file and the
+ * host maps the block inside the guest-RAM backing file (SHM_PATH) --
+ * see tests/ram-test.sh. With CAB_VM_LAUNCH set (space-separated
+ * command, double quotes group arguments with spaces, e.g.
+ * qemu-system-aarch64 ... -append "console=ttyAMA0 ..."), that command
+ * is exec'd instead of the qemu-user exec and PLUGIN_AARCH64 is the
+ * in-guest path; the native reference check is skipped. Used by
+ * tests/vm-test.sh and tests/ram-test.sh. */
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -96,25 +102,41 @@ int main(int argc, char** argv)
     }
     std::vector<std::string> launchCmd;
     if (const char* vm = getenv("CAB_VM_LAUNCH")) {
-        std::string s(vm);
-        size_t pos = 0;
-        while (pos < s.size()) {
-            while (pos < s.size() && s[pos] == ' ')
-                pos++;
-            if (pos >= s.size())
-                break;
-            size_t next = s.find(' ', pos);
-            launchCmd.push_back(s.substr(pos, next - pos));
-            if (next == std::string::npos)
-                break;
-            pos = next + 1;
+        /* Split on spaces; double quotes group spaces into one argument
+         * (the quotes are stripped) -- enough for kernel cmdlines and
+         * plain paths. */
+        std::string s(vm), cur;
+        bool inQuote = false;
+        for (size_t i = 0; i < s.size(); i++) {
+            char c = s[i];
+            if (c == '"') {
+                inQuote = !inQuote;
+                continue;
+            }
+            if (c == ' ' && !inQuote) {
+                if (!cur.empty()) {
+                    launchCmd.push_back(cur);
+                    cur.clear();
+                }
+                continue;
+            }
+            cur += c;
         }
+        if (!cur.empty())
+            launchCmd.push_back(cur);
 #ifndef _WIN32
         if (!launchCmd.empty())
             refPlugin = nullptr;
 #endif
     }
-    cab::BridgeInstance bridge(argv[1], argv[2], argv[3], shmPath ? shmPath : "", launchCmd);
+    uint64_t ramBase = 0;
+    std::string shmAddrFile;
+    if (const char* off = getenv("CAB_RAM_BASE"))
+        ramBase = strtoull(off, nullptr, 0);
+    if (const char* f = getenv("CAB_SHM_ADDR_FILE"))
+        shmAddrFile = f;
+    cab::BridgeInstance bridge(argv[1], argv[2], argv[3], shmPath ? shmPath : "",
+                               launchCmd, ramBase, shmAddrFile);
     cab::BridgeInfo info;
     check(bridge.open(argv[4], info), "bridge opens the aarch64 plug-in");
     if (!bridge.isOpen())

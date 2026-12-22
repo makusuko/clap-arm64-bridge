@@ -21,13 +21,19 @@ the real plug-in in a qemu-user process (Linux) or a qemu-system-aarch64 guest
 - System-VM tests: `tools/build-guest-image.sh [OUTDIR]` builds the guest
   image (default `build/guest-image/`; downloads the Debian arm64 kernel
   over HTTPS with a pinned sha256 — override both via CAB_KERNEL_DEB_URL /
-  CAB_KERNEL_DEB_SHA256 when bumping the kernel); `tests/vm-test.sh DIR` (Linux host
-  side) and `./build.sh wintest DIR` (Win32 side under Wine) run the full
-  bridge suite against it. Both stage the test plug-in into a host directory
-  shared read-only over 9p at `/plugins` — the same path the Windows
-  front-end uses for installed plug-ins — so the tests exercise the
-  production plug-in path. The Wine harness needs two helpers (built by
-  win-test.sh): a stay-alive PE launcher (Wine gives shebang-script children
+  CAB_KERNEL_DEB_SHA256 when bumping the kernel, and the matching
+  linux-headers/linux-kbuild debs via CAB_HEADERS_*_DEB_URL /
+  CAB_KBUILD_DEB_URL — `cab_shm.ko` is built against those exact
+  headers, vermagic and modversions must match the booted kernel);
+  `tests/vm-test.sh DIR` (ivshmem, Linux host side), `tests/ram-test.sh DIR`
+  (RAM-backed transport) and `./build.sh wintest DIR` (Win32 side under
+  Wine) run the full bridge suite against it. `tests/darling-test.sh DIR`
+  runs the RAM-backed suite with the guest on macOS qemu under Darling
+  (prerequisites in the script header). All stage the test plug-in into a
+  host directory shared read-only over 9p at `/plugins` — the same path
+  the Windows front-end uses for installed plug-ins — so the tests
+  exercise the production plug-in path. The Wine harness needs two helpers
+  (built by win-test.sh): a stay-alive PE launcher (Wine gives shebang-script children
   a handle that signals immediately, which would make the bridge's
   child-dead check misfire) and a `Z:\`→Unix path-translating script (Wine
   cannot CreateProcess a Unix ELF). On real Windows the front-end launches
@@ -92,6 +98,31 @@ the real plug-in in a qemu-user process (Linux) or a qemu-system-aarch64 guest
   with finit_module and mounts the host plug-in share read-only at
   `/plugins` before exec'ing the bridge; a failed mount is a warning, not
   fatal (the baked-in test plug-in still runs).
+- Third transport (RAM-backed, for qemu without ivshmem — macOS): the
+  whole guest RAM is a host-visible backing file
+  (`-machine virt,memory-backend=mem` + `memory-backend-file,share=on`).
+  `/dev/mem` cannot map System RAM on arm64 (strict devmem refuses it,
+  `iomem=relaxed` does not help) and `memmap=` is not parsed there, so
+  `tools/guest/cab_shm.c` (cab_shm.ko, in the initramfs) carves the block
+  out of the guest RAM itself: `alloc_pages_exact` (physically contiguous,
+  every page refcounted — plain high-order `alloc_pages` refcounts only
+  the head page and `vm_insert_page` then fails with EINVAL on the tails)
+  plus a `/dev/cab_shm` misc device whose mmap `vm_insert_page`s the
+  pages cacheable. The guest init (cmdline token `cab_shm`; `/proc/cmdline`
+  ends with a newline — parse token boundaries with isspace) reads the
+  block's physical address from the device, writes it to the rw `cabctl`
+  9p share (tmp file + rename, so the host never reads a partial write),
+  then acquire-polls the magic word; the host (`BridgeInstance` with
+  `ramBase` + `shmAddrFile`) polls the share, maps the block at
+  phys − ramBase inside the backing file and release-stores the magic
+  after the memset. The mapping is normal cacheable memory (unlike the
+  ivshmem BAR), but the shm_read/shm_write bounce path stays — it is
+  shared with --map mode. Not implemented on the Win32 side (Windows
+  keeps ivshmem). The transport is host-arch independent (works on
+  Apple Silicon); for acceleration, query `qemu-system-aarch64 -accel
+  help` and pass `-machine accel=hvf:tcg` when hvf is listed (the Homebrew
+  macOS bottle is TCG-only) — tests/ram-test.sh and tests/vm-test.sh do
+  this detection; a future macOS front-end must do the same.
 - The exported `build/aarch64-sysroot` is a **runtime** prefix, trimmed by
   `trim_sysroot` in build.sh to the ELF loader + versioned shared libraries
   (~6 MB): no headers, binaries, static libs or sanitizers. Keep it that

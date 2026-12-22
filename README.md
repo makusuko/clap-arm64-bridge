@@ -70,6 +70,22 @@ Working end to end (see `./build.sh test`), validated with the official
   `CreateFileMapping` for the shared block, `CreateProcess` for
   qemu-system-aarch64, spin-wait on the reply word. Proven end to end under
   Wine (`./build.sh wintest`): open, params, audio and state all pass.
+- **RAM-backed transport** for hosts whose qemu has no ivshmem (macOS):
+  the whole guest RAM is a host-visible backing file
+  (`memory-backend-file,share=on`), the guest's `cab_shm.ko` carves the
+  shared block out of that RAM and maps it as `/dev/cab_shm`, and the
+  guest init hands the block's physical address to the host through a
+  small rw 9p control share. Proven end to end with the full bridge
+  suite both on Linux qemu (`tests/ram-test.sh`) and on **macOS qemu
+  10.2 running under Darling** (`tests/darling-test.sh`). The transport
+  is host-arch independent, so it works on Apple Silicon too; there the
+  aarch64 guest can additionally run accelerated — query
+  `qemu-system-aarch64 -accel help` and pass `-machine accel=hvf:tcg`
+  when hvf is listed (the colon fallback belongs to the machine
+  property, not `-accel`; the Homebrew bottle is TCG-only;
+  `tests/ram-test.sh` does this detection). Note that an arm64 Mac could
+  also skip qemu entirely with a native arm64 front-end build — not
+  implemented.
 - `cab-manager`: browse the Open MPC catalog and install aarch64 plug-ins
   into `~/.clap` on Linux or `%LOCALAPPDATA%\Programs\Common\CLAP` on
   Windows, yabridgectl-style (below).
@@ -130,10 +146,19 @@ they were built with, on any host with qemu-user.
   reaches the guest through the same read-only 9p share (`/plugins`) the
   Windows front-end uses for installed plug-ins. Build the image with
   `tools/build-guest-image.sh [OUTDIR]` (default `build/guest-image/`;
-  downloads the Debian arm64 kernel, cross-compiles `tools/guest/init.c`,
-  packs the bridge, runtime libs and the 9p module chain); the directory
-  needs `vmlinuz`, `initramfs.cpio.gz` and `size.txt` (power-of-two region
-  size).
+  downloads the Debian arm64 kernel, cross-compiles `tools/guest/init.c`
+  and `tools/guest/cab_shm.c` against that kernel's headers, packs the
+  bridge, runtime libs, the 9p module chain and `cab_shm.ko`); the
+  directory needs `vmlinuz`, `initramfs.cpio.gz` and `size.txt`
+  (power-of-two region size).
+- `tests/ram-test.sh GUEST_IMAGE_DIR` — the **RAM-backed transport**: the
+  guest RAM itself is the host-visible backing file, `cab_shm.ko` carves
+  the shared block out of it (no ivshmem needed), and the guest hands the
+  block address to the host through a rw 9p control share (`cabctl`).
+  Same suite, same guest image as vm-test.sh.
+- `tests/darling-test.sh [GUEST_IMAGE_DIR]` — the RAM-backed suite with
+  the guest on **macOS qemu inside Darling** (see the script header for
+  the prerequisites); the host side runs natively on Linux.
 - `./build.sh wintest GUEST_IMAGE_DIR` — the same suite through the **Win32
   transport under Wine**: the MinGW `win-test.exe` maps the backing file with
   `CreateFileMapping`, launches the guest via `CreateProcess` and spins on
@@ -332,6 +357,11 @@ builds it and uploads it as an artifact.
 
 ## Known limitations
 
+- **The RAM-backed transport is host-side POSIX only so far** — the Win32
+  `BridgeInstance` rejects it (Windows uses ivshmem). The macOS CLAP
+  front-end itself is not written yet; the transport is proven end to end
+  (`tests/ram-test.sh`, `tests/darling-test.sh`), wiring it into
+  `clap_entry.cpp` for Darwin is the remaining step.
 - **Windows needs a patched QEMU build — the main open risk.** Verified
   against qemu master: `memory-backend-file` is compiled only for POSIX
   hosts (`system/physmem.c`), so stock Windows builds (e.g.
@@ -385,11 +415,16 @@ tests/layout_dump.c        protocol layout dump, diffed across arches
 tests/state_tool.cpp       state chunk export/import tool (project transfer)
 tests/real-plugins.sh      real Open MPC plug-in tests (installs via cab-manager)
 tests/vm-test.sh           system-VM test (qemu-system + ivshmem + 9p share)
+tests/ram-test.sh          RAM-backed transport test (guest RAM + cab_shm.ko)
+tests/darling-test.sh      RAM-backed test through macOS qemu under Darling
 tests/win-test.sh          Win32 transport test under Wine (MinGW harness)
 tests/validate.sh          clap-validator runner
 tools/cab_manager.py       the catalog + install CLI (built into build/cab-manager)
 tools/build-guest-image.sh builds the aarch64 guest image (kernel + initramfs)
-tools/guest/init.c         guest /init: ivshmem setup, 9p mount, exec bridge
+tools/guest/init.c         guest /init: transport setup, 9p mounts, exec bridge
+tools/guest/cab_shm.c      guest kernel module: RAM carveout + /dev/cab_shm
+tools/guest/Makefile       kbuild makefile for cab_shm.ko
+tools/darling/stubs.c      Darling dyld stub for the macOS qemu bottle
 packaging/                 RPM/DEB/tarball packaging, man pages, install.sh
 packaging/build-windows-zip.sh + packaging/windows/   Windows zip + install.bat
 .github/workflows/ci.yml   CI: build + test + real (bookworm) and the Windows
