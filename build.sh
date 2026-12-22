@@ -87,6 +87,29 @@ build_manager() {
     echo "built build/cab-manager (single-file CLI: search / info / install / update / list / remove)"
 }
 
+# The exported sysroot is a runtime prefix (qemu-user -L, guest images,
+# packages), not a build toolchain: keep the ELF loader and the
+# versioned shared libraries, drop headers, user-space binaries,
+# static libraries, dev symlinks and build-time-only runtimes.
+# Idempotent; safe to re-run on an already-trimmed sysroot.
+trim_sysroot() {
+    local s="$PWD/build/aarch64-sysroot"
+    [ -d "$s/lib" ] || return 0
+    rm -rf "$s/bin" "$s/include"
+    find "$s/lib" -maxdepth 1 -name '*.a' -delete
+    find "$s/lib" -maxdepth 1 -name '*.o' -delete
+    # Unversioned libNAME.so dev symlinks (runtime sonames are
+    # versioned; real unversioned files like libmemusage.so stay).
+    find "$s/lib" -maxdepth 1 -type l -name '*.so' -delete
+    # Linker scripts (ASCII text, build-time only).
+    for f in "$s/lib"/*.so; do
+        [ -f "$f" ] && [ ! -L "$f" ] && head -c 2 "$f" | grep -q '/\*' && rm -f "$f"
+    done
+    rm -f "$s/lib"/libasan.so* "$s/lib"/libtsan.so* "$s/lib"/libubsan.so* \
+          "$s/lib"/libhwasan.so* "$s/lib"/liblsan.so* "$s/lib"/libitm.so*
+    # libgomp stays: an execution-time OpenMP runtime some plug-ins may need.
+}
+
 build_podman() {
     podman build -t localhost/clap-arm64-bridge-build -f Containerfile .
     podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build ./build.sh local
@@ -94,6 +117,7 @@ build_podman() {
     # binaries on the host against the same libraries they were built with.
     podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build \
         bash -c 'rm -rf build/aarch64-sysroot && cp -r /usr/aarch64-linux-gnu build/aarch64-sysroot'
+    trim_sysroot
 }
 
 case "${1:-auto}" in
