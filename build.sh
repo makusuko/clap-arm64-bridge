@@ -8,6 +8,7 @@
 #   ./build.sh local    build with the machine's own compilers
 #   ./build.sh podman   build inside a debian:bookworm podman container
 #   ./build.sh test     run the end-to-end tests (after a build)
+#   ./build.sh real     test with real Open MPC plug-ins (network, cached)
 #   ./build.sh validate run clap-validator when available
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -68,6 +69,19 @@ run_tests() {
     ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
 }
 
+build_manager() {
+    # Single-file executable CLI (python zipapp): build/cab-manager
+    command -v python3 >/dev/null || { echo "python3 needed for the manager" >&2; exit 1; }
+    mkdir -p build
+    local tmp
+    tmp=$(mktemp -d)
+    cp tools/cab_manager.py "$tmp/__main__.py"
+    python3 -m zipapp "$tmp" -o build/cab-manager -p "/usr/bin/env python3"
+    rm -rf "$tmp"
+    chmod +x build/cab-manager
+    echo "built build/cab-manager (single-file CLI: search / info / install / update / list / remove)"
+}
+
 build_podman() {
     podman build -t localhost/clap-arm64-bridge-build -f Containerfile .
     podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build ./build.sh local
@@ -80,7 +94,9 @@ build_podman() {
 case "${1:-auto}" in
     local)  build_local ;;
     podman) build_podman ;;
+    manager) build_manager ;;
     test)   run_tests ;;
+    real)   tests/real-plugins.sh "${@:2}" ;;
     validate)
         [ -x build/x86_64/clap-arm64-bridge.clap ] || build_local
         tests/validate.sh "${@:2}"
@@ -95,7 +111,7 @@ case "${1:-auto}" in
         fi
         ;;
     *)
-        echo "usage: $0 [local|podman|test|validate|auto]" >&2
+        echo "usage: $0 [local|podman|manager|test|real|validate|auto]" >&2
         exit 2
         ;;
 esac
