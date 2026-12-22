@@ -27,3 +27,34 @@ jobs:
         run: ./build.sh real
       - name: clap-validator (skips cleanly when not installed)
         run: ./build.sh validate
+
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ binutils gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 mingw-w64-x86-64-dev \
+            qemu-user qemu-system-arm \
+            wine64 wine \
+            cpio curl xz-utils ca-certificates python3 zip
+      - name: Build (Linux side)
+        run: ./build.sh local
+      - name: Build the aarch64 guest image
+        run: tools/build-guest-image.sh
+      - name: System-VM test (qemu-system + ivshmem + 9p share)
+        run: tests/vm-test.sh build/guest-image
+      - name: Build the Windows front-end (MinGW) + protocol layout check
+        run: ./build.sh windows
+      - name: Windows transport test under Wine
+        run: ./build.sh wintest build/guest-image
+      - name: Windows zip packaging
+        run: packaging/build-windows-zip.sh
+      - name: Upload the Windows zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: clap-arm64-bridge-windows-zip
+          path: dist/*-win-x86_64.zip
