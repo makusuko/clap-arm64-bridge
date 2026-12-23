@@ -163,6 +163,8 @@ struct VmLaunch {
     std::string guestPluginPath;
     std::string shareDir; /* host dir exported as the "plugins" 9p share */
     std::vector<std::string> cmd;
+    uint16_t wakePort = 0;  /* serial wake: virtconsole chardev localport */
+    uint16_t readyPort = 0; /* serial wake: chardev remote = our bound socket */
     /* macOS (RAM-backed) only: */
     std::string addrFile; /* ctl-share file the guest writes the block phys to */
     std::string tempDir;  /* per-instance dir, removed when the bridge dies */
@@ -187,6 +189,33 @@ static std::string qemuKV(const std::string& v)
         out += c;
     }
     return out;
+}
+
+/* Serial wake channel: a virtconsole whose chardev is a UDP socket on
+ * localhost. qemu binds wakePort (localport) and connects to readyPort
+ * (remote) — a connected UDP socket only accepts datagrams from that
+ * peer, so the host binds its wake socket to readyPort and sends
+ * one-byte wake datagrams to wakePort after each command publish (and
+ * every ~10 ms while spinning on reply). The guest bridge blocks on
+ * read(/dev/hvc0) instead of spinning on the request word. Without
+ * free ports no channel is added and the guest polls as before. */
+static void addWakeArgs(VmLaunch& vm)
+{
+    vm.readyPort = cab::BridgeInstance::pickUdpPort();
+    vm.wakePort = cab::BridgeInstance::pickUdpPort();
+    while (vm.wakePort && vm.wakePort == vm.readyPort)
+        vm.wakePort = cab::BridgeInstance::pickUdpPort();
+    if (!vm.wakePort || !vm.readyPort) {
+        vm.wakePort = vm.readyPort = 0;
+        return;
+    }
+    vm.cmd.push_back("-chardev");
+    vm.cmd.push_back("udp,id=wake,host=127.0.0.1,port=" + std::to_string(vm.readyPort) +
+                     ",localaddr=127.0.0.1,localport=" + std::to_string(vm.wakePort));
+    vm.cmd.push_back("-device");
+    vm.cmd.push_back("virtio-serial-pci,id=wakebus");
+    vm.cmd.push_back("-device");
+    vm.cmd.push_back("virtconsole,bus=wakebus.0,chardev=wake");
 }
 
 /* Maps the host plug-in path to its in-guest path and the host directory
@@ -286,6 +315,7 @@ static VmLaunch vmSetup()
         "-device", "ivshmem-plain,memdev=shm",
         "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none,readonly=on",
     };
+    addWakeArgs(vm);
     return vm;
 }
 #endif
@@ -368,6 +398,7 @@ static VmLaunch vmSetup()
             "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none,readonly=on",
             "-virtfs", "local,path=" + qemuKV(vm.tempDir + "/ctl") + ",mount_tag=cabctl,security_model=none",
         };
+        addWakeArgs(vm);
     } catch (...) {
         removeVmTemp(vm.tempDir);
         throw;
@@ -393,21 +424,41 @@ static cab::BridgeInstance* makeBridge(std::string& guestPath, std::string& vmTe
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
     if (!g_settings.runtime.empty()) {
-        VmLaunch vm = vmSetup();
-        guestPath = vm.guestPluginPath;
+        /* The wake ports are embedded in the launch command, so a bind
+         * race with a concurrent plug-in launch (two instances picked
+         * the same free port) is retried with a fresh pair. */
+        for (int attempt = 0;; attempt++) {
+            VmLaunch vm = vmSetup();
+            guestPath = vm.guestPluginPath;
 #ifdef __APPLE__
-        vmTempDir = vm.tempDir;
-        try {
-            return new cab::BridgeInstance("", "", "", vm.shmPath, vm.cmd,
-                                           kGuestRamBase, vm.addrFile);
-        } catch (...) {
-            removeVmTemp(vm.tempDir);
-            vmTempDir.clear();
-            throw;
-        }
-#else
-        return new cab::BridgeInstance("", "", "", vm.shmPath, vm.cmd);
+            vmTempDir = vm.tempDir;
 #endif
+            try {
+#ifdef __APPLE__
+                return new cab::BridgeInstance("", "", "", vm.shmPath, vm.cmd,
+                                               kGuestRamBase, vm.addrFile,
+                                               vm.wakePort, vm.readyPort);
+#else
+                return new cab::BridgeInstance("", "", "", vm.shmPath, vm.cmd, 0, "",
+                                               vm.wakePort, vm.readyPort);
+#endif
+            } catch (const std::runtime_error& e) {
+#ifdef __APPLE__
+                removeVmTemp(vm.tempDir);
+                vmTempDir.clear();
+#endif
+                std::string msg = e.what();
+                bool portRace = msg.find("wake socket bind") != std::string::npos;
+                /* With the wake channel configured, a qemu that dies at
+                 * launch is most likely a wakePort bind race with a
+                 * concurrent launch (qemu exits immediately); retry
+                 * with a fresh port pair. */
+                bool guestDiedAtLaunch = vm.wakePort &&
+                    msg.find("guest exited before sharing") != std::string::npos;
+                if ((!portRace && !guestDiedAtLaunch) || attempt >= 2)
+                    throw;
+            }
+        }
     }
 #endif
     guestPath = g_settings.pluginPath;
@@ -500,21 +551,29 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
     }
     self->bridge = nullptr;
     std::string guestPath;
-    try {
-        self->bridge = makeBridge(guestPath, self->vmTempDir);
-    } catch (const std::exception& e) {
-        /* memfd/fork/resource failures must not escape into the DAW. */
-        fprintf(stderr, "clap-arm64-bridge: cannot start the bridge process: %s\n", e.what());
-        return false;
-    }
-    if (!self->bridge->open(guestPath, self->info)) {
-        fprintf(stderr, "clap-arm64-bridge: failed to open %s through the bridge\n",
-                guestPath.c_str());
+    for (int attempt = 0;; attempt++) {
+        try {
+            self->bridge = makeBridge(guestPath, self->vmTempDir);
+        } catch (const std::exception& e) {
+            /* memfd/fork/resource failures must not escape into the DAW. */
+            fprintf(stderr, "clap-arm64-bridge: cannot start the bridge process: %s\n", e.what());
+            return false;
+        }
+        if (self->bridge->open(guestPath, self->info))
+            break;
+        /* A qemu chardev bind race with a concurrent launch kills the
+         * guest at startup; retry with fresh wake ports (VM transports
+         * only). Plug-in errors leave the guest alive and are not
+         * retried, and neither are our own command timeouts. */
+        bool retry = !g_settings.runtime.empty() && self->bridge->guestDied() && attempt < 2;
+        fprintf(stderr, "clap-arm64-bridge: failed to open %s through the bridge%s\n",
+                guestPath.c_str(), retry ? " (retrying)" : "");
         delete self->bridge;
         self->bridge = nullptr;
         removeVmTemp(self->vmTempDir);
         self->vmTempDir.clear();
-        return false;
+        if (!retry)
+            return false;
     }
     self->params.resize((size_t)self->info.numParams);
     self->textMaps.resize((size_t)self->info.numParams);
@@ -1200,21 +1259,26 @@ struct PresetProvider {
         if (opened) return true;
         if (g_settings.pluginPath.empty()) return false;
         std::string guestPath;
-        try {
-            bridge = makeBridge(guestPath, vmTempDir);
-        } catch (const std::exception&) {
-            bridge = nullptr;
-            return false;
-        }
-        if (!bridge->open(guestPath, info)) {
+        for (int attempt = 0;; attempt++) {
+            try {
+                bridge = makeBridge(guestPath, vmTempDir);
+            } catch (const std::exception&) {
+                bridge = nullptr;
+                return false;
+            }
+            if (bridge->open(guestPath, info)) {
+                opened = true;
+                return true;
+            }
+            /* Same wake-port race retry as pluginInit (VM transports). */
+            bool retry = !g_settings.runtime.empty() && bridge->guestDied() && attempt < 2;
             delete bridge;
             bridge = nullptr;
             removeVmTemp(vmTempDir);
             vmTempDir.clear();
-            return false;
+            if (!retry)
+                return false;
         }
-        opened = true;
-        return true;
     }
 };
 

@@ -101,10 +101,10 @@ build_windows() {
     "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ \
         -Iinclude -Isrc/host -Ivendor/clap/include -shared \
         -o build/windows/clap-arm64-bridge.clap \
-        src/host/clap_entry.cpp src/host/bridge_instance.cpp
+        src/host/clap_entry.cpp src/host/bridge_instance.cpp -lws2_32
     "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ \
         -Iinclude -Isrc/host \
-        -o build/windows/win-test.exe tests/test_host.cpp src/host/bridge_instance.cpp
+        -o build/windows/win-test.exe tests/test_host.cpp src/host/bridge_instance.cpp -lws2_32
     x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Iinclude \
         -o build/windows/layout_dump.exe tests/layout_dump.c
     # The protocol struct must lay out identically on Windows too; run the

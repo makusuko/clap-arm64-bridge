@@ -58,6 +58,7 @@ cleanup() {
     # there -- ps + kill by pid does. Kill only the qemu processes
     # this test started (pre-existing pids are in pre-qemu.pids) so a
     # failed run leaves no VM holding the deleted workspace.
+    [ -n "${WAKE_HOLDER:-}" ] && kill "$WAKE_HOLDER" 2>/dev/null
     printf '%s\n' \
         "ps -axo pid,command | grep qemu-system-aarch64 | grep -v grep | while read -r line; do set -- \$line; grep -qx \"\$1\" /Volumes/SystemRoot$W/pre-qemu.pids || kill -9 \"\$1\"; done" \
         'exit' | "$DARLING" shell >/dev/null 2>&1
@@ -73,19 +74,46 @@ truncate -s 536870912 "$W/guestram.bin"
 D="/Volumes/SystemRoot$W"
 QEMU=/usr/local/opt/qemu/bin/qemu-system-aarch64
 
+# Serial wake: two localhost UDP ports for the virtconsole chardev
+# (Darling shares the host network stack, so the Linux-side test_host
+# reaches the Darling qemu's bound socket). A helper holds both sockets
+# bound until just before the launch; qemu connects to READY_PORT
+# (remote) and only accepts wake datagrams from that peer, which
+# test_host binds.
+python3 - "$W/wake_ports" <<'EOF' &
+import socket, sys, time
+socks, ports = [], []
+while len(ports) < 2:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    if p in ports:
+        s.close()
+        continue
+    socks.append(s)
+    ports.append(p)
+open(sys.argv[1], "w").write("%d %d" % (ports[0], ports[1]))
+time.sleep(600)
+EOF
+WAKE_HOLDER=$!
+for i in $(seq 1 100); do [ -s "$W/wake_ports" ] && break; sleep 0.1; done
+read WAKE_PORT READY_PORT < "$W/wake_ports"
+
 CMDS=$(cat <<EOF
 export DYLD_FORCE_FLAT_NAMESPACE=1
 export DYLD_INSERT_LIBRARIES=/Volumes/SystemRoot/tmp/stubs.dylib
-$QEMU -machine virt,memory-backend=mem -cpu cortex-a57 -m 512M -smp 2 -display none -serial file:$D/serial.log -nic none -kernel $D/vmlinuz -initrd $D/initramfs.cpio.gz -append "console=ttyAMA0 cab_shm" -object memory-backend-file,id=mem,size=536870912,mem-path=$D/guestram.bin,share=on -virtfs local,path=$D/plugdir,mount_tag=plugins,security_model=none,readonly=on -virtfs local,path=$D/ctldir,mount_tag=cabctl,security_model=none
+$QEMU -machine virt,memory-backend=mem -cpu cortex-a57 -m 512M -smp 2 -display none -serial file:$D/serial.log -nic none -kernel $D/vmlinuz -initrd $D/initramfs.cpio.gz -append "console=ttyAMA0 cab_shm" -object memory-backend-file,id=mem,size=536870912,mem-path=$D/guestram.bin,share=on -virtfs local,path=$D/plugdir,mount_tag=plugins,security_model=none,readonly=on -virtfs local,path=$D/ctldir,mount_tag=cabctl,security_model=none -chardev udp,id=wake,host=127.0.0.1,port=$READY_PORT,localaddr=127.0.0.1,localport=$WAKE_PORT -device virtio-serial-pci,id=wakebus -device virtconsole,bus=wakebus.0,chardev=wake
 exit
 EOF
 )
 
 echo "== RAM-backed bridge test through macOS qemu (Darling) =="
+kill "$WAKE_HOLDER" 2>/dev/null; wait "$WAKE_HOLDER" 2>/dev/null # release the ports
 printf '%s\n' "$CMDS" | env \
     CAB_RAM_BASE=0x40000000 \
     CAB_SHM_ADDR_FILE="$W/ctldir/addr" \
     CAB_VM_LAUNCH="$DARLING shell" \
+    CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
     ./build/x86_64/test_host - - - /plugins/test_gain.so - "$W/guestram.bin"
 rc=$?
 if [ $rc -ne 0 ]; then

@@ -48,6 +48,7 @@ WORK=$(mktemp -d /tmp/cab-win.XXXXXX)
 export CAB_QEMU_PIDFILE="$WORK/qemu.pid"
 
 cleanup() {
+    [ -n "${WAKE_HOLDER:-}" ] && kill "$WAKE_HOLDER" 2>/dev/null
     [ -f "$WORK/qemu.pid" ] && kill "$(cat "$WORK/qemu.pid")" 2>/dev/null
     # Stray launcher.exe wine processes of THIS run (matched by its work
     # dir in the command line; never the script itself).
@@ -130,9 +131,39 @@ LAUNCH="$LAUNCH -object memory-backend-file,id=shm,mem-path=$(Z "$SHM"),size=$SI
 LAUNCH="$LAUNCH -device ivshmem-plain,memdev=shm"
 LAUNCH="$LAUNCH -virtfs local,path=$(Z "$WORK/plugdir"),mount_tag=plugins,security_model=none,readonly=on"
 
+# Serial wake: two localhost UDP ports for the virtconsole chardev.
+# A helper holds both sockets bound until just before the launch, so
+# nothing else can take them in between; qemu connects to READY_PORT
+# (remote) and only accepts wake datagrams from that peer, which
+# win-test.exe (Winsock under Wine) binds. The WAKE_PORT window stays
+# open during the Wine/launcher startup chain (seconds) — a lost race
+# fails loudly (qemu bind error) and a rerun passes.
+python3 - "$WORK/wake_ports" <<'EOF' &
+import socket, sys, time
+socks, ports = [], []
+while len(ports) < 2:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    if p in ports:
+        s.close()
+        continue
+    socks.append(s)
+    ports.append(p)
+open(sys.argv[1], "w").write("%d %d" % (ports[0], ports[1]))
+time.sleep(600)
+EOF
+WAKE_HOLDER=$!
+for i in $(seq 1 100); do [ -s "$WORK/wake_ports" ] && break; sleep 0.1; done
+read WAKE_PORT READY_PORT < "$WORK/wake_ports"
+LAUNCH="$LAUNCH -chardev udp,id=wake,host=127.0.0.1,port=$READY_PORT,localaddr=127.0.0.1,localport=$WAKE_PORT"
+LAUNCH="$LAUNCH -device virtio-serial-pci,id=wakebus -device virtconsole,bus=wakebus.0,chardev=wake"
+
 echo "== windows transport test under Wine (file mapping + CreateProcess + spin) =="
 echo "   guest image: $IMG (region $SIZE bytes), WINEPREFIX=$WINEPREFIX"
-CAB_VM_LAUNCH="$LAUNCH" wine ./build/windows/win-test.exe \
+kill "$WAKE_HOLDER" 2>/dev/null; wait "$WAKE_HOLDER" 2>/dev/null # release the ports
+CAB_VM_LAUNCH="$LAUNCH" CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
+    wine ./build/windows/win-test.exe \
     - - - /plugins/test_gain.so - "$(Z "$SHM")"
 rc=$?
 if [ $rc -ne 0 ]; then

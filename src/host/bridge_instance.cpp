@@ -20,6 +20,7 @@
 #include <string>
 
 #ifdef _WIN32
+#include <winsock2.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -31,6 +32,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #endif
 
 #include "bridge_protocol.h"
@@ -82,13 +86,23 @@ struct BridgeInstance::Impl {
     BridgeInfo info;
     uint32_t nextRequest = 0;
     std::mutex lock;
+    /* Serial wake (polling transports): datagrams to the VM's
+     * virtconsole chardev so the guest blocks on a tty read instead of
+     * spinning. wakeFd < 0 disables it. */
+    int wakeFd = -1;
+    uint16_t wakePort = 0;
+    uint16_t readyPort = 0;
+    bool guestDiedFlag = false;
+    std::chrono::steady_clock::time_point lastWake{};
 
     Impl(const std::string& q, const std::string& s, const std::string& b,
          const std::string& shm, const std::vector<std::string>& cmd,
-         uint64_t ramBase, const std::string& addrFile)
+         uint64_t ramBase, const std::string& addrFile, uint16_t wakePort,
+         uint16_t readyPort)
         : qemu(resolveQemu(q)), sysroot(s), bridgeBin(b), shmPath(shm),
           launchCmd(cmd), poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty()),
-          ramMode(!addrFile.empty()), ramBase(ramBase), shmAddrFile(addrFile)
+          ramMode(!addrFile.empty()), ramBase(ramBase), shmAddrFile(addrFile),
+          wakePort(wakePort), readyPort(readyPort)
     {
         if (!cmd.empty() && shm.empty())
             throw std::runtime_error("launchCmd requires a shared file path");
@@ -147,9 +161,21 @@ struct BridgeInstance::Impl {
             }
         }
 
+        try {
+            setupWakeSocket();
+        } catch (...) {
+            /* No child yet, but the mapping/fd must not leak. */
+            if (sh) munmap(sh, sizeof(BridgeShared));
+            if (fd >= 0) ::close(fd);
+            sh = nullptr;
+            fd = -1;
+            throw;
+        }
+
         pid = fork();
         if (pid < 0) {
             if (sh) munmap(sh, sizeof(BridgeShared));
+            if (wakeFd >= 0) { ::close(wakeFd); wakeFd = -1; }
             ::close(fd);
             fd = -1;
             sh = nullptr;
@@ -194,6 +220,7 @@ struct BridgeInstance::Impl {
                     waitpid(pid, nullptr, 0);
                     pid = -1;
                 }
+                if (wakeFd >= 0) { ::close(wakeFd); wakeFd = -1; }
                 ::close(fd);
                 fd = -1;
                 throw;
@@ -204,6 +231,51 @@ struct BridgeInstance::Impl {
             ::close(fd);
             fd = -1;
         }
+    }
+
+    /* Serial wake socket, set up before the launch so a failure here
+     * cannot leak a running child. Bound to readyPort: qemu's chardev
+     * socket is connected to 127.0.0.1:readyPort and only accepts
+     * datagrams from that peer, so the wake datagrams must come from
+     * this port. */
+    void setupWakeSocket()
+    {
+        if (!wakePort && !readyPort)
+            return;
+        if (!wakePort || !readyPort)
+            throw std::runtime_error("serial wake needs both wakePort and readyPort");
+        wakeFd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (wakeFd < 0)
+            throw std::runtime_error(std::string("wake socket: ") + strerror(errno));
+        fcntl(wakeFd, F_SETFD, FD_CLOEXEC); /* don't leak the port into the child */
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(readyPort);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(wakeFd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+            std::string err = strerror(errno);
+            ::close(wakeFd);
+            wakeFd = -1;
+            throw std::runtime_error("wake socket bind :" + std::to_string(readyPort)
+                                     + ": " + err);
+        }
+    }
+
+    /* Serial wake: one datagram to the VM's virtconsole chardev; the
+     * guest receives it as a tty interrupt and wakes from its read.
+     * Errors are ignored -- the resend during the reply spin covers a
+     * qemu that is not listening yet. */
+    void sendWake()
+    {
+        if (wakeFd < 0)
+            return;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(wakePort);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        char byte = 'W';
+        sendto(wakeFd, &byte, 1, 0, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+        lastWake = std::chrono::steady_clock::now();
     }
 
     /* RAM-backed transport: wait for the guest to report its block's
@@ -256,6 +328,7 @@ struct BridgeInstance::Impl {
     ~Impl()
     {
         closeLocked();
+        if (wakeFd >= 0) ::close(wakeFd);
         if (sh) munmap(sh, sizeof(BridgeShared));
         if (fd >= 0) ::close(fd);
         if (poll && !shmPath.empty())
@@ -268,6 +341,7 @@ struct BridgeInstance::Impl {
         int status;
         if (waitpid(pid, &status, WNOHANG) == pid) {
             pid = -1;
+            guestDiedFlag = true;
             return true;
         }
         return false;
@@ -285,6 +359,7 @@ struct BridgeInstance::Impl {
         if (!poll)
             bridge_futex_wake(&sh->request);
 #endif
+        sendWake();
         if (poll) {
             /* Polling transport (qemu-system/ivshmem): no futexes cross
              * the boundary, so spin on the reply word, yielding the
@@ -301,6 +376,11 @@ struct BridgeInstance::Impl {
                 if ((spins & 0xFFF) == 0) {
                     if (std::chrono::steady_clock::now() >= deadline)
                         break;
+                    /* Re-send the wake: covers a datagram lost while
+                     * qemu or the guest driver were not listening yet. */
+                    if (wakeFd >= 0 && std::chrono::steady_clock::now() - lastWake
+                        >= std::chrono::milliseconds(10))
+                        sendWake();
                     sched_yield();
                 }
             }
@@ -370,6 +450,12 @@ struct BridgeInstance::Impl {
     HANDLE mapping = nullptr;
     HANDLE process = nullptr;
     std::string shmPath;
+    /* Serial wake: datagrams to the VM's virtconsole chardev (Winsock). */
+    SOCKET wakeSock = INVALID_SOCKET;
+    uint16_t wakePort = 0;
+    uint16_t readyPort = 0;
+    bool guestDiedFlag = false;
+    std::chrono::steady_clock::time_point lastWake{};
 
     /* One command-line argument, quoted per the MSVCRT rules when it
      * contains spaces or quotes: backslashes double before a quote and
@@ -399,8 +485,10 @@ struct BridgeInstance::Impl {
 
     Impl(const std::string& q, const std::string& s, const std::string& b,
          const std::string& shm, const std::vector<std::string>& cmd,
-         uint64_t /*ramBase*/, const std::string& addrFile)
-        : poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty()), shmPath(shm)
+         uint64_t /*ramBase*/, const std::string& addrFile, uint16_t wakePort,
+         uint16_t readyPort)
+        : poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty()), shmPath(shm),
+          wakePort(wakePort), readyPort(readyPort)
     {
         if (!addrFile.empty())
             throw std::runtime_error(
@@ -446,6 +534,18 @@ struct BridgeInstance::Impl {
         memset(sh, 0, sizeof(BridgeShared));
         sh->magic = BRIDGE_MAGIC;
 
+        try {
+            setupWakeSocket();
+        } catch (...) {
+            /* No child yet, but the mapping must not leak. */
+            UnmapViewOfFile(sh);
+            sh = nullptr;
+            CloseHandle(mapping);
+            mapping = nullptr;
+            DeleteFileA(shmPath.c_str());
+            throw;
+        }
+
         std::vector<std::string> args = cmd;
         if (args.empty())
             args = { q, "-L", s, b, "--map", shmPath };
@@ -467,6 +567,10 @@ struct BridgeInstance::Impl {
             sh = nullptr;
             CloseHandle(mapping);
             mapping = nullptr;
+            if (wakeSock != INVALID_SOCKET) {
+                closesocket(wakeSock);
+                wakeSock = INVALID_SOCKET;
+            }
             DeleteFileA(shmPath.c_str());
             throw std::runtime_error("CreateProcess: " + std::to_string(err));
         }
@@ -474,9 +578,56 @@ struct BridgeInstance::Impl {
         process = pi.hProcess;
     }
 
+    /* Serial wake socket, set up before the launch so a failure here
+     * cannot leak a running child. Bound to readyPort: qemu's chardev
+     * socket is connected to 127.0.0.1:readyPort and only accepts
+     * datagrams from that peer, so the wake datagrams must come from
+     * this port. */
+    void setupWakeSocket()
+    {
+        if (!wakePort && !readyPort)
+            return;
+        if (!wakePort || !readyPort)
+            throw std::runtime_error("serial wake needs both wakePort and readyPort");
+        static std::once_flag wsaOnce;
+        std::call_once(wsaOnce, [] {
+            WSADATA wsa;
+            WSAStartup(MAKEWORD(2, 2), &wsa);
+        });
+        wakeSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (wakeSock == INVALID_SOCKET)
+            throw std::runtime_error("wake socket: " + std::to_string(WSAGetLastError()));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(readyPort);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(wakeSock, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            closesocket(wakeSock);
+            wakeSock = INVALID_SOCKET;
+            throw std::runtime_error("wake socket bind :" + std::to_string(readyPort)
+                                     + ": " + std::to_string(err));
+        }
+    }
+
+    void sendWake()
+    {
+        if (wakeSock == INVALID_SOCKET)
+            return;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(wakePort);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        char byte = 'W';
+        sendto(wakeSock, &byte, 1, 0, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+        lastWake = std::chrono::steady_clock::now();
+    }
+
     ~Impl()
     {
         closeLocked();
+        if (wakeSock != INVALID_SOCKET)
+            closesocket(wakeSock);
         if (sh)
             UnmapViewOfFile(sh);
         if (mapping)
@@ -487,7 +638,12 @@ struct BridgeInstance::Impl {
 
     bool childDead()
     {
-        return !process || WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        if (!process) return true;
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+            guestDiedFlag = true;
+            return true;
+        }
+        return false;
     }
 
     void closeLocked()
@@ -517,6 +673,7 @@ struct BridgeInstance::Impl {
         sh->command = cmd;
         uint32_t req = ++nextRequest;
         __atomic_store_n(&sh->request, req, __ATOMIC_RELEASE);
+        sendWake();
         /* No futexes cross the VM boundary: spin on the reply word,
          * yielding the core periodically; the deadline bounds the spin. */
         const auto deadline = std::chrono::steady_clock::now()
@@ -531,6 +688,11 @@ struct BridgeInstance::Impl {
             if ((spins & 0xFFF) == 0) {
                 if (std::chrono::steady_clock::now() >= deadline)
                     break;
+                /* Re-send the wake: covers a datagram lost while qemu
+                 * or the guest driver were not listening yet. */
+                if (wakeSock != INVALID_SOCKET && std::chrono::steady_clock::now() - lastWake
+                    >= std::chrono::milliseconds(10))
+                    sendWake();
                 SwitchToThread();
             }
         }
@@ -550,12 +712,62 @@ struct BridgeInstance::Impl {
 BridgeInstance::BridgeInstance(const std::string& qemu, const std::string& sysroot,
                                const std::string& bridgeBin, const std::string& shmPath,
                                const std::vector<std::string>& launchCmd,
-                               uint64_t ramBase, const std::string& shmAddrFile)
-    : impl_(new Impl(qemu, sysroot, bridgeBin, shmPath, launchCmd, ramBase, shmAddrFile))
+                               uint64_t ramBase, const std::string& shmAddrFile,
+                               uint16_t wakePort, uint16_t readyPort)
+    : impl_(new Impl(qemu, sysroot, bridgeBin, shmPath, launchCmd, ramBase, shmAddrFile,
+                     wakePort, readyPort))
 {
 }
 
+uint16_t BridgeInstance::pickUdpPort()
+{
+#ifdef _WIN32
+    static std::once_flag wsaOnce;
+    std::call_once(wsaOnce, [] {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET)
+        return 0;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0; /* ephemeral */
+    uint16_t port = 0;
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0) {
+        int len = sizeof addr; /* Winsock uses int, POSIX socklen_t */
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
+            port = ntohs(addr.sin_port);
+    }
+    closesocket(s);
+    return port;
+#else
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0)
+        return 0;
+    fcntl(s, F_SETFD, FD_CLOEXEC);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0; /* ephemeral */
+    uint16_t port = 0;
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0) {
+        socklen_t len = sizeof addr;
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
+            port = ntohs(addr.sin_port);
+    }
+    ::close(s);
+    return port;
+#endif
+}
+
 BridgeInstance::~BridgeInstance() = default;
+
+bool BridgeInstance::guestDied() const
+{
+    return impl_->guestDiedFlag;
+}
 
 bool BridgeInstance::isOpen() const
 {

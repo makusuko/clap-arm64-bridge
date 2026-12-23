@@ -55,9 +55,12 @@ README.md for the architecture.
   against qemu master: memory-backend-file is POSIX-only
   (system/physmem.c), so Win32 builds have no file-backed guest RAM;
   ivshmem-plain also needs eventfd (qemu#666, open) and virtfs/9p is
-  Linux/macOS/FreeBSD-only. A patched build or a stream-transport
-  rewrite (virtio-serial/slirp TCP) is needed. Documented in README
-  Known limitations.
+  Linux/macOS/FreeBSD-only. Minimal path: one contained qemu patch
+  (Win32 file-backed RAM via MapViewOfFile) + RAM-backed transport
+  (cab_shm, no ivshmem) + per-plugin initramfs overlay instead of 9p
+  + the serial wake channel (stock virtio-serial). Alternative: a
+  stream-transport rewrite (no patch, major rewrite). Documented in
+  README Known limitations.
 - Packages: `packaging/build-packages.sh [rpm|deb|tar|all]` builds RPM
   (Rocky 8, glibc 2.28 baseline), DEB (bookworm) and a tarball in podman;
   the x86_64 front-end is compiled inside each target image. Keep the
@@ -82,7 +85,26 @@ README.md for the architecture.
   `resource2` under qemu-system, or a plain file) and **polls** the sequence
   words; the host side is `BridgeInstance` with `shmPath` (polling) or
   `launchCmd` (qemu-system launch). No futexes cross that boundary — never
-  add any. ivshmem facts: BAR2 is the shared memory, BAR0 is a 256-byte
+  add any. **Serial wake (optional)**: a virtconsole (`/dev/hvc0`,
+  virtio_console.ko in the initramfs) whose chardev is a UDP socket on
+  localhost lets the guest block on `read()` instead of spinning — the
+  host sends one-byte datagrams after each request publish and every
+  ~10 ms while spinning on the reply word (idle VM: ~100% → ~0.4% CPU
+  under TCG, measured). Two ports are required: qemu binds wakePort
+  (localport) and **connects** to readyPort (remote) — a connected UDP
+  socket only accepts datagrams from that peer, so the host binds its
+  wake socket to readyPort and sends to wakePort. The guest waits with
+  poll(…, 1 s) and re-checks the request word after every wake and
+  timeout, so a lost datagram or a host that never sends wakes degrades
+  to ≤1 s extra latency instead of a deadlock; without the channel (or
+  if the tty open/config fails) the guest polls as before. Front-ends
+  pick both ports via `BridgeInstance::pickUdpPort()` and retry the
+  launch with a fresh pair on a bind race — including when qemu dies at
+  startup (wakePort race: `BridgeInstance::guestDied()` distinguishes
+  it from plug-in errors and our own timeouts; pluginInit/ensureOpen
+  retry open() only on observed guest death, VM transports only).
+  Tests pass the ports via CAB_WAKE_PORT/CAB_READY_PORT, with a helper
+  holding them bound until just before launch. ivshmem facts: BAR2 is the shared memory, BAR0 is a 256-byte
   register block; the guest kernel needs the default highmem machine
   layout (mem64 window) to assign the 64-bit BAR, and maps it via
   `/sys/bus/pci/devices/*/resource2` with no driver. Because no driver

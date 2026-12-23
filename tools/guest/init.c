@@ -72,6 +72,10 @@ static void setup_9p(void)
         "/lib/modules/virtio_pci_modern_dev.ko",
         "/lib/modules/virtio_pci.ko",
         "/lib/modules/9pnet_virtio.ko",
+        /* Serial wake channel (host->guest command wake): the host
+         * writes wake bytes to the virtconsole chardev; the bridge
+         * blocks on read(/dev/hvc0) instead of spinning. */
+        "/lib/modules/virtio_console.ko",
     };
     for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++)
         load_module(mods[i]);
@@ -215,16 +219,24 @@ static int run_ram_backed(void)
 }
 
 /* Run the bridge against the given --map argument; returns its exit
- * code (or 127 on exec failure). stdin/stdout/stderr are the console. */
+ * code (or 127 on exec failure). stdin/stdout/stderr are the console.
+ * When the virtconsole exists (/dev/hvc0, loaded above), it is passed
+ * as the wake tty so the bridge blocks on read instead of polling. */
 static int run_bridge(const char *maparg)
 {
-    printf("init: exec /bridge_aarch64 --map %s\n", maparg);
+    const char *wake = access("/dev/hvc0", F_OK) == 0 ? "/dev/hvc0" : NULL;
+    printf("init: exec /bridge_aarch64 --map %s%s%s\n", maparg,
+           wake ? " wake=" : "", wake ? wake : "");
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
         setenv("LD_LIBRARY_PATH", "/lib/aarch64-linux-gnu:/lib", 1);
-        execl("/bridge_aarch64", "bridge_aarch64", "--map", maparg,
-              (char *)NULL);
+        if (wake)
+            execl("/bridge_aarch64", "bridge_aarch64", "--map", maparg,
+                  wake, (char *)NULL);
+        else
+            execl("/bridge_aarch64", "bridge_aarch64", "--map", maparg,
+                  (char *)NULL);
         printf("init: FATAL: exec /bridge_aarch64: %s\n", strerror(errno));
         _exit(127);
     }
