@@ -13,11 +13,14 @@ cp -R "$SRC/runtime" "$DEST/"
 cp "$SRC/cab-manager" "$DEST/cab-manager"
 chmod +x "$DEST/cab-manager"
 
-# qemu: prefer the payload copy; otherwise take it from Homebrew (the
-# binary's dylib references are absolute Homebrew paths, so a bare copy
-# works when brew qemu is installed).
+# qemu: prefer the payload copy; otherwise take it from a standard
+# prefix -- Homebrew (/opt/homebrew on Apple Silicon, /usr/local on
+# Intel; per-user) or MacPorts (/opt/local; system-wide). The binary's
+# dylib references are absolute prefix paths, so a bare copy works when
+# the same package manager is installed.
 if [ ! -x "$DEST/runtime/qemu-system-aarch64" ]; then
-    for q in /opt/homebrew/bin/qemu-system-aarch64 /usr/local/bin/qemu-system-aarch64; do
+    for q in /opt/homebrew/bin/qemu-system-aarch64 /usr/local/bin/qemu-system-aarch64 \
+             /opt/local/bin/qemu-system-aarch64; do
         if [ -x "$q" ]; then
             cp "$q" "$DEST/runtime/qemu-system-aarch64"
             break

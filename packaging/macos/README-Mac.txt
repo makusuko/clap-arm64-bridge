@@ -17,6 +17,18 @@ Install
 3. qemu: the installer copies qemu-system-aarch64 from the payload or
    from Homebrew. Without either, install it first:
        brew install qemu
+   Homebrew uses fixed prefixes, so this is zero-configuration: the
+   installer finds qemu at /opt/homebrew/bin (Apple Silicon) or
+   /usr/local/bin (Intel Macs) automatically, per-user install, no
+   admin rights needed. MacPorts (/opt/local/bin, system-wide) is
+   auto-detected too. Re-run install.command after installing qemu
+   (or copy the binary into
+   ~/Library/Application Support/ClapARMBridge/runtime/).
+   Manual qemu builds in non-standard locations are not auto-detected:
+   copy qemu-system-aarch64 into the runtime dir above, or rebuild the
+   payload with QEMU_MAC_DIR pointing at a self-contained qemu (a
+   Homebrew bottle is NOT self-contained -- its dylibs reference the
+   Cellar by absolute path).
    On Apple Silicon, qemu runs the aarch64 guest accelerated (HVF)
    when the qemu build supports it; otherwise TCG emulation.
 4. Install plug-ins from the Open MPC catalog:

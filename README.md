@@ -7,6 +7,21 @@ inside any CLAP-capable DAW (Bitwig, Reaper, Ardour, …) or CLAP host, the way
 Wine: a native plug-in on the host side, the real plug-in in a separate
 process, audio and control over shared memory.
 
+## Status
+
+- **Linux (qemu-user transport): tested on real systems** — developed on
+  x86_64 Linux, installed and used in a real DAW (Bitwig); CI runs the
+  full suite on Debian bookworm.
+- **Windows and macOS ports: proof of concept.** The host-side code is
+  proven under [Wine](https://www.winehq.org/) (Win32 transport test,
+  `./build.sh wintest`) and [Darling](https://www.darlinghq.org/) (full
+  macOS stack: installer, installed bundle, VM launch, plug-in —
+  `tests/darling-frontend-test.sh`), but **neither port has been tested on
+  a real Windows or macOS system**. The Windows transport additionally
+  needs a patched qemu build (see Known limitations).
+- **LLM disclosure:** developed with LLM assistance (Mistral Vibe,
+  Mistral AI); all code is human-reviewed and tested.
+
 ```
  DAW (x86_64)                    host process                 qemu-user process (aarch64)
  ┌───────────────┐      ┌──────────────────────────┐      ┌─────────────────────────────┐
@@ -260,10 +275,15 @@ an `install.command`. On the Mac:
 1. Extract and run `install.command` — provisions
    `~/Library/Application Support/ClapARMBridge` (runtime + cab-manager;
    qemu from the payload, `QEMU_MAC_DIR`, or Homebrew — `brew install
-   qemu` otherwise). `QEMU_MAC_DIR` must hold a self-contained qemu: a
-   Homebrew bottle references its Cellar dylibs by absolute path, so a
-   copied bottle qemu launches only on Macs with Homebrew at the same
-   prefix.
+   qemu` otherwise). Homebrew's fixed prefixes make this
+   zero-configuration: the installer auto-detects qemu at
+   `/opt/homebrew/bin` (Apple Silicon) or `/usr/local/bin` (Intel,
+   both Homebrew, per-user) and `/opt/local/bin` (MacPorts,
+   system-wide). Manual installs are not auto-detected — copy the
+   binary into the runtime dir. `QEMU_MAC_DIR`
+   must hold a self-contained qemu: a Homebrew bottle references its
+   Cellar dylibs by absolute path, so a copied bottle qemu launches
+   only on Macs with Homebrew at the same prefix.
 2. `"$HOME/Library/Application Support/ClapARMBridge/cab-manager"
    install <plugin-id>` (quote the path — it contains a space) —
    installs per-plug-in wrapper **bundles** + sidecars into
