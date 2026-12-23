@@ -44,7 +44,12 @@ aarch64 Linux guest boots the same `bridge_aarch64` binary, and the shared
 block lives in an ivshmem PCI BAR backed by a host file both sides map.
 Futexes cannot cross that boundary, so both sides **poll** the sequence words
 (`bridge_aarch64 --map PATH` on the guest, the polling transport in
-`BridgeInstance` on the host). The BAR maps as device memory on arm64, so the
+`BridgeInstance` on the host). The front-ends configure a **serial wake**
+channel by default: a virtconsole (`/dev/hvc0`) whose chardev is a UDP socket on
+localhost lets the guest block on a tty read instead of spinning (the host
+sends one-byte wake datagrams after each command publish). Measured under
+TCG: an idle VM drops from ~100% of one host core to under 1%. The BAR maps as
+device memory on arm64, so the
 guest bounces bulk data through normal-memory buffers. The protocol struct is
 identical; only the transport differs. On Windows the front-end is a MinGW
 DLL: it creates the backing file in the temp dir, pre-sizes it to the ivshmem
@@ -425,7 +430,9 @@ builds it and uploads it as an artifact.
 ## Known limitations
 
 - **The RAM-backed transport is not implemented on Windows** — the Win32
-  `BridgeInstance` rejects it (Windows uses ivshmem). macOS uses it.
+  `BridgeInstance` rejects it (Windows uses ivshmem). macOS uses it;
+  the minimal Windows qemu patch path (below) would use it instead of
+  ivshmem.
 - **macOS: unsigned build, DMG needs a Mac.** The package script emits a
   tar.gz + install.command everywhere; a compressed .dmg is produced only
   when the script runs on macOS (hdiutil) — no maintained HFS+ writer
@@ -441,9 +448,14 @@ builds it and uploads it as an artifact.
   ivshmem-plain additionally needs eventfd (qemu gitlab #666, open) and
   virtfs/9p is restricted to Linux/macOS/FreeBSD hosts. The Win32
   host-side transport itself is proven end to end under Wine
-  (`./build.sh wintest`, Linux qemu); what remains is a Windows qemu
-  build providing the required features — a patched build, or a stream
-  transport (virtio-serial or slirp TCP) instead of shared memory.
+  (`./build.sh wintest`, Linux qemu). The minimal path is one contained
+  qemu patch — port file-backed RAM to Win32 (MapViewOfFile) — combined
+  with the RAM-backed transport (cab_shm.ko, no ivshmem/eventfd), a
+  per-plug-in initramfs overlay instead of 9p, and the serial wake
+  channel (stock virtio-serial). Avoiding the patch entirely means
+  rewriting the Windows transport as a pure stream protocol over
+  virtio-serial (major rewrite, audio latency risk). Neither is
+  implemented; testing on real Windows hardware is still pending.
 - **Windows: one VM per plug-in instance.** Each loaded plug-in boots
   its own qemu-system-aarch64 guest (~512 MB, a few seconds on first
   load). A shared multi-instance VM (slot-based shared region) is

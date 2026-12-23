@@ -17,7 +17,15 @@
  * the sequence words instead. The BAR maps as device memory on arm64,
  * so bulk data bounces through normal-memory buffers (see below).
  *
- *   bridge_aarch64 --map /sys/bus/pci/devices/0000:00:01.0/resource2
+ *   bridge_aarch64 --map /sys/bus/pci/devices/0000:00:01.0/resource2 [WAKE_TTY]
+ *
+ * With WAKE_TTY (a virtconsole, /dev/hvc0) the guest blocks on a
+ * read() instead of spinning: the host sends one byte per command
+ * through the serial chardev, which reaches the guest as a tty
+ * interrupt. The request word is still re-checked before every block
+ * and after every wake, so a lost wake byte is never fatal (the host
+ * re-sends while it spins on the reply word). Without WAKE_TTY, or
+ * when the open fails, the guest polls as before.
  *
  * (A plain file works too -- same code path, handy for tests. The
  * RAM-backed transport maps the cab_shm chardev instead; see
@@ -29,6 +37,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <poll.h>
+#include <termios.h>
+#include <unistd.h>
 
 #include "vst2_abi.h"
 #include "bridge_protocol.h"
@@ -36,6 +47,7 @@
 
 static BridgeShared* sh;
 static int poll_transport; /* --map mode: poll sequence words, no futexes */
+static int wakefd = -1;     /* --map mode with WAKE_TTY: block on read */
 static Vst2Effect* effect;
 static void* library;
 static float sampleRate = 44100.0f;
@@ -289,7 +301,7 @@ static int cmdGetState(void)
 int main(int argc, char** argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: bridge_aarch64 FD | --map PATH\n");
+        fprintf(stderr, "usage: bridge_aarch64 FD | --map PATH [WAKE_TTY]\n");
         return 2;
     }
     size_t size = sizeof(BridgeShared);
@@ -298,9 +310,9 @@ int main(int argc, char** argv)
          * also maps (an ivshmem BAR via sysfs under qemu-system, the
          * cab_shm chardev of the RAM-backed transport, or a plain
          * file). No futexes cross this boundary -- both sides poll the
-         * sequence words. */
+         * sequence words, unless a wake tty replaces the guest spin. */
         if (argc < 3) {
-            fprintf(stderr, "usage: bridge_aarch64 --map PATH\n");
+            fprintf(stderr, "usage: bridge_aarch64 --map PATH [WAKE_TTY]\n");
             return 2;
         }
         int fd = open(argv[2], O_RDWR);
@@ -311,6 +323,25 @@ int main(int argc, char** argv)
         sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         close(fd);
         poll_transport = 1;
+        if (argc >= 4) {
+            /* Serial wake: block on the tty instead of spinning. Raw
+             * mode so single wake bytes are delivered immediately; if
+             * the terminal cannot be configured the tty may stay in
+             * canonical mode (read would wait for a newline that never
+             * comes), so any failure falls back to polling. */
+            wakefd = open(argv[3], O_RDWR | O_NOCTTY);
+            if (wakefd >= 0) {
+                struct termios tio;
+                if (tcgetattr(wakefd, &tio) != 0 ||
+                    (cfmakeraw(&tio), tcsetattr(wakefd, TCSANOW, &tio) != 0)) {
+                    perror("bridge: wake tty config (polling instead)");
+                    close(wakefd);
+                    wakefd = -1;
+                }
+            } else {
+                perror("bridge: wake tty open (polling instead)");
+            }
+        }
     } else {
         int fd = atoi(argv[1]);
         sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -326,12 +357,33 @@ int main(int argc, char** argv)
 
     uint32_t handled = 0;
     for (;;) {
-        uint32_t req;
-        while ((req = __atomic_load_n(&sh->request, __ATOMIC_ACQUIRE)) == handled) {
+        uint32_t req = __atomic_load_n(&sh->request, __ATOMIC_ACQUIRE);
+        if (req == handled) {
+            if (wakefd >= 0) {
+                /* Serial wake: wait for the host's signal, but bound
+                 * the wait: on timeout the request word is re-checked,
+                 * so a lost datagram or a host that never sends wakes
+                 * degrades to <=1 s extra latency instead of a
+                 * deadlock (idle CPU stays ~0 either way; normal wakes
+                 * arrive in <=10 ms via the host's resend). */
+                struct pollfd pfd = { wakefd, POLLIN, 0 };
+                if (poll(&pfd, 1, 1000) > 0 && (pfd.revents & POLLIN)) {
+                    char buf[64];
+                    if (read(wakefd, buf, sizeof buf) <= 0) {
+                        close(wakefd);
+                        wakefd = -1; /* tty gone: fall back to polling */
+                    }
+                } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    close(wakefd);
+                    wakefd = -1;
+                }
+                continue;
+            }
             if (poll_transport)
                 __asm__ volatile("yield" ::: "memory"); /* dedicated vCPU */
             else
                 bridge_futex_wait(&sh->request, handled, 100);
+            continue;
         }
         handled = req;
 

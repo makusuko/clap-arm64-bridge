@@ -54,7 +54,7 @@ RAM_BYTES=$((RAM_MB * 1024 * 1024))
 RAM_BASE=0x40000000                   # qemu virt machine RAM base
 
 WORK=$(mktemp -d /tmp/cab-ram.XXXXXX)
-trap 'rm -rf "$WORK"' EXIT
+trap 'kill "$WAKE_HOLDER" 2>/dev/null; rm -rf "$WORK"' EXIT
 SHM="$WORK/guestram.bin"
 truncate -s "$RAM_BYTES" "$SHM"
 
@@ -73,9 +73,37 @@ LAUNCH="$LAUNCH -object memory-backend-file,id=mem,size=$RAM_BYTES,mem-path=$SHM
 LAUNCH="$LAUNCH -virtfs local,path=$WORK/plugdir,mount_tag=plugins,security_model=none,readonly=on"
 LAUNCH="$LAUNCH -virtfs local,path=$WORK/ctldir,mount_tag=cabctl,security_model=none"
 
+# Serial wake: two localhost UDP ports for the virtconsole chardev.
+# A helper holds both sockets bound until just before the launch, so
+# nothing else can take the ports in between (qemu binds WAKE_PORT at
+# startup, the host side binds READY_PORT); qemu connects to READY_PORT
+# (remote) and only accepts wake datagrams from that peer.
+python3 - "$WORK/wake_ports" <<'EOF' &
+import socket, sys, time
+socks, ports = [], []
+while len(ports) < 2:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    if p in ports:
+        s.close()
+        continue
+    socks.append(s)
+    ports.append(p)
+open(sys.argv[1], "w").write("%d %d" % (ports[0], ports[1]))
+time.sleep(600)
+EOF
+WAKE_HOLDER=$!
+for i in $(seq 1 100); do [ -s "$WORK/wake_ports" ] && break; sleep 0.1; done
+read WAKE_PORT READY_PORT < "$WORK/wake_ports"
+LAUNCH="$LAUNCH -chardev udp,id=wake,host=127.0.0.1,port=$READY_PORT,localaddr=127.0.0.1,localport=$WAKE_PORT"
+LAUNCH="$LAUNCH -device virtio-serial-pci,id=wakebus -device virtconsole,bus=wakebus.0,chardev=wake"
+
 echo "== RAM-backed bridge test (guest RAM as backing file, cab_shm.ko carveout, polling transport) =="
 echo "   guest image: $IMG (RAM ${RAM_MB}M at $RAM_BASE)"
+kill "$WAKE_HOLDER" 2>/dev/null; wait "$WAKE_HOLDER" 2>/dev/null # release the ports
 CAB_RAM_BASE="$RAM_BASE" CAB_SHM_ADDR_FILE="$WORK/ctldir/addr" CAB_VM_LAUNCH="$LAUNCH" \
+    CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
     ./build/x86_64/test_host - - - /plugins/test_gain.so - "$SHM"
 rc=$?
 if [ $rc -ne 0 ]; then

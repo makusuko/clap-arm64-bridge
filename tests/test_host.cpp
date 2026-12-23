@@ -135,8 +135,13 @@ int main(int argc, char** argv)
         ramBase = strtoull(off, nullptr, 0);
     if (const char* f = getenv("CAB_SHM_ADDR_FILE"))
         shmAddrFile = f;
+    uint16_t wakePort = 0, readyPort = 0;
+    if (const char* p = getenv("CAB_WAKE_PORT"))
+        wakePort = (uint16_t)atoi(p);
+    if (const char* p = getenv("CAB_READY_PORT"))
+        readyPort = (uint16_t)atoi(p);
     cab::BridgeInstance bridge(argv[1], argv[2], argv[3], shmPath ? shmPath : "",
-                               launchCmd, ramBase, shmAddrFile);
+                               launchCmd, ramBase, shmAddrFile, wakePort, readyPort);
     cab::BridgeInfo info;
     check(bridge.open(argv[4], info), "bridge opens the aarch64 plug-in");
     if (!bridge.isOpen())

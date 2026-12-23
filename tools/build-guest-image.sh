@@ -153,12 +153,14 @@ cp -L "$LIBS/ld-linux-aarch64.so.1" "$R/lib/"
 for l in libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 libgcc_s.so.1 libgomp.so.1 libstdc++.so.6; do
     cp -L "$LIBS/$l" "$R/lib/aarch64-linux-gnu/$l"
 done
-# 9p module chain for the host plug-in share (from the same kernel deb;
-# load order is encoded in tools/guest/init.c).
+# 9p module chain for the host plug-in share + virtio_console for the
+# serial wake channel (from the same kernel deb; load order is encoded
+# in tools/guest/init.c).
 KMODS=$(echo "$WORK"/lib/modules/*/kernel)
 for m in fs/netfs/netfs fs/fscache/fscache net/9p/9pnet fs/9p/9p \
          drivers/virtio/virtio_pci_legacy_dev drivers/virtio/virtio_pci_modern_dev \
-         drivers/virtio/virtio_pci net/9p/9pnet_virtio; do
+         drivers/virtio/virtio_pci net/9p/9pnet_virtio \
+         drivers/char/virtio_console; do
     cp "$KMODS/$m.ko" "$R/lib/modules/$(basename "$m").ko"
 done
 

@@ -56,13 +56,32 @@ public:
     BridgeInstance(const std::string& qemu, const std::string& sysroot,
                    const std::string& bridgeBin, const std::string& shmPath = "",
                    const std::vector<std::string>& launchCmd = {},
-                   uint64_t ramBase = 0, const std::string& shmAddrFile = "");
+                   uint64_t ramBase = 0, const std::string& shmAddrFile = "",
+                   uint16_t wakePort = 0, uint16_t readyPort = 0);
+    /* Serial wake (polling transports): the VM's virtconsole chardev
+     * is a UDP socket on localhost — qemu binds wakePort (localport)
+     * and connects to readyPort (remote), so it only accepts datagrams
+     * from 127.0.0.1:readyPort. The constructor binds its wake socket
+     * to readyPort and sends one-byte datagrams to wakePort after every
+     * request publish — and every ~10 ms while spinning on the reply
+     * word — so the guest blocks on a tty read instead of spinning.
+     * Both ports must be in the launch command
+     * (-chardev udp,...,port=readyPort,...,localport=wakePort) and the
+     * wake tty passed to the guest bridge; both 0 disables the wake
+     * (the guest polls). pickUdpPort() returns a currently-free
+     * localhost UDP port for the caller to put in the launch command. */
+    static uint16_t pickUdpPort();
     ~BridgeInstance();
 
     BridgeInstance(const BridgeInstance&) = delete;
     BridgeInstance& operator=(const BridgeInstance&) = delete;
 
     bool isOpen() const;
+    /* True when the bridge process was observed dead during a command
+     * or wait (e.g. qemu exited at launch — a chardev bind race with a
+     * concurrent launch). Timeouts we enforce ourselves do not set it.
+     * Lets callers retry a launch with fresh wake ports. */
+    bool guestDied() const;
     bool open(const std::string& pluginPath, BridgeInfo& info);
     /* All returns false when the command failed or the bridge died. */
     bool setRateAndBlock(float sampleRate, int32_t maxBlockSize);

@@ -2,3 +2,4 @@ build/
 dist/
 *.o
 __pycache__/
+.local/
