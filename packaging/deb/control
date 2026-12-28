@@ -3,7 +3,7 @@ Version: 0.5.0
 Section: sound
 Priority: optional
 Architecture: amd64
-Maintainer: Markus Sunela <markus.sunela@iki.fi>
+Maintainer: makusuko <30700548+makusuko@users.noreply.github.com>
 Depends: python3, qemu-user, libstdc++6, libc6 (>= 2.36)
 Description: run aarch64 VST2 plug-ins on x86_64 Linux hosts
  A native CLAP front-end bridges over shared memory to the real plug-in

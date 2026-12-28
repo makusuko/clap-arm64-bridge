@@ -46,9 +46,9 @@ cp -a /src/dist/stage-rpm/. %{buildroot}/
 /usr/share/doc/clap-arm64-bridge/
 
 %changelog
-* Tue Dec 22 2026 Markus Sunela <markus.sunela@iki.fi> - 0.5.0-1
+* Tue Dec 22 2026 makusuko <30700548+makusuko@users.noreply.github.com> - 0.5.0-1
 - 0.5.0: auto-provisioned runtime on first install, plug-in source tracking
   in cab-manager list, available command, atomic text-conversion probes,
   state fallback for chunk-less plug-ins
-* Tue Dec 22 2026 Markus Sunela <markus.sunela@iki.fi> - 0.1.0-1
+* Tue Dec 22 2026 makusuko <30700548+makusuko@users.noreply.github.com> - 0.1.0-1
 - Initial package
