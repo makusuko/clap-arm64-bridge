@@ -42,6 +42,7 @@ if [ ! -f build/windows/win-test.exe ] || \
 fi
 
 export WINEPREFIX="${CAB_WINEPREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/cab-wineprefix}"
+mkdir -p "$WINEPREFIX" # wine chdir's into the prefix; it must exist (fresh CI runners)
 # Headless safety: never let Wine prompt for Gecko/Mono in CI.
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
 WORK=$(mktemp -d /tmp/cab-win.XXXXXX)
