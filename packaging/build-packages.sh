@@ -118,7 +118,9 @@ build_tar() {
   mkdir -p "dist/$name"
   cp -a dist/stage-tar/usr "dist/$name/"
   cp README.md LICENSE packaging/install.sh "dist/$name/"
-  tar czf "dist/$name.tar.gz" -C dist "$name"
+  # Root ownership in the archive headers: never record the local
+  # username of whoever built the tarball.
+  tar --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" -C dist "$name"
   rm -rf "dist/$name"
   ls -la "dist/$name.tar.gz"
 }
