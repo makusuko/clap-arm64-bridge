@@ -31,7 +31,8 @@ fi
 run_one() {
     local clap="$1"
     echo "== clap-validator: $clap =="
-    env -u CAB_PLUGIN -u CAB_QEMU -u CAB_SYSROOT -u CAB_BRIDGE -u CAB_UID -u CAB_ID -u CAB_NAME \
+    env -u CAB_PLUGIN -u CAB_QEMU -u CAB_SYSROOT -u CAB_BRIDGE -u CAB_UID -u CAB_CLAP_ID \
+        -u CAB_ID -u CAB_NAME \
         "$VALIDATOR" validate "$clap"
 }
 
@@ -39,6 +40,16 @@ run_one() {
 if [ -f build/x86_64/clap-arm64-bridge.clap ] && [ -f build/aarch64/test_gain.so ]; then
     echo "== clap-validator: built front-end + test gain =="
     CAB_PLUGIN="$PWD/build/aarch64/test_gain.so" \
+    CAB_BRIDGE="$PWD/build/aarch64/bridge_aarch64" \
+    CAB_SYSROOT="$SYSROOT" \
+        "$VALIDATOR" validate ./build/x86_64/clap-arm64-bridge.clap
+fi
+
+# 1b. The same front-end hosting the aarch64 CLAP test plug-in.
+if [ -f build/x86_64/clap-arm64-bridge.clap ] && [ -f build/aarch64/test_gain.clap ]; then
+    echo "== clap-validator: built front-end + CLAP test plug-in =="
+    CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
+    CAB_CLAP_ID="dev.clap-arm64-bridge.test-clap" \
     CAB_BRIDGE="$PWD/build/aarch64/bridge_aarch64" \
     CAB_SYSROOT="$SYSROOT" \
         "$VALIDATOR" validate ./build/x86_64/clap-arm64-bridge.clap

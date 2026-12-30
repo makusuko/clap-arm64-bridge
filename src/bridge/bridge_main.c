@@ -1,15 +1,17 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later
- * clap-arm64-bridge -- run aarch64 VST2 plug-ins on a foreign-arch host.
+ * clap-arm64-bridge -- run aarch64 VST2 and CLAP plug-ins on a foreign-arch host.
  *
- * bridge_aarch64: runs one aarch64 VST2 plug-in for a
- * foreign-architecture host. Built for aarch64 and started by the
- * host through qemu-user:
+ * bridge_aarch64: runs one aarch64 plug-in (VST2 or CLAP, detected by
+ * entry symbol) for a foreign-architecture host. Built for aarch64 and
+ * started by the host through qemu-user:
  *
  *   qemu-aarch64 -L SYSROOT bridge_aarch64 FD
  *
  * FD is the host's memfd holding a BridgeShared (bridge_protocol.h).
- * No CLAP, no JUCE here: only the plug-in, the VST2 ABI declarations
- * and libc, so the emulated side stays small.
+ * No CLAP host framework, no JUCE here: only the plug-in, the ABI
+ * declarations (vst2_abi.h, the vendored CLAP headers) and libc, so
+ * the emulated side stays small. The CLAP guest host lives in
+ * bridge_clap.c; this file owns the transport and the VST2 host.
  *
  * Alternative transport for qemu-system (the Windows path): the host
  * shares the block through an ivshmem PCI BAR, which the guest maps
@@ -44,19 +46,21 @@
 #include "vst2_abi.h"
 #include "bridge_protocol.h"
 #include "bridge_sync.h"
+#include "bridge_clap.h"
 
-static BridgeShared* sh;
-static int poll_transport; /* --map mode: poll sequence words, no futexes */
+BridgeShared* sh;
+int poll_transport; /* --map mode: poll sequence words, no futexes */
 static int wakefd = -1;     /* --map mode with WAKE_TTY: block on read */
+static int clapMode;        /* the open plug-in is hosted as CLAP */
 static Vst2Effect* effect;
 static void* library;
-static float sampleRate = 44100.0f;
-static int32_t blockSize = 512;
-static double samplePos;
-static double ppqPos;
-static int ppqValid; /* host sent a beats timeline; else extrapolated */
-static double tempo = 120.0;
-static int playing;
+float sampleRate = 44100.0f;
+int32_t blockSize = 512;
+double samplePos;
+double ppqPos;
+int ppqValid; /* host sent a beats timeline; else extrapolated */
+double tempo = 120.0;
+int playing;
 static Vst2TimeInfo timeInfo;
 static Vst2MidiEvent midiEvents[BRIDGE_MAX_EVENTS];
 static Vst2Events vstEvents;
@@ -71,12 +75,12 @@ static float* outPtrs[BRIDGE_MAX_CHANNELS];
  * into the block may escape to libc or plug-in code: bulk data goes
  * through these normal-memory bounce buffers with aligned 32-bit
  * copies (byte tails use single-byte accesses, also legal there). */
-static char bounceText[BRIDGE_MAX_TEXT];
-static uint8_t bounceData[BRIDGE_MAX_DATA];
-static float bounceIn[BRIDGE_MAX_CHANNELS][BRIDGE_MAX_FRAMES];
-static float bounceOut[BRIDGE_MAX_CHANNELS][BRIDGE_MAX_FRAMES];
+char bounceText[BRIDGE_MAX_TEXT] __attribute__((aligned(4))); /* shm_read writes 32-bit words */
+uint8_t bounceData[BRIDGE_MAX_DATA];
+float bounceIn[BRIDGE_MAX_CHANNELS][BRIDGE_MAX_FRAMES];
+float bounceOut[BRIDGE_MAX_CHANNELS][BRIDGE_MAX_FRAMES];
 
-static void shm_read(void* dst, const volatile void* src, size_t bytes)
+void shm_read(void* dst, const volatile void* src, size_t bytes)
 {
     size_t n = bytes / 4, i;
     uint32_t* d = dst;
@@ -87,7 +91,7 @@ static void shm_read(void* dst, const volatile void* src, size_t bytes)
         ((uint8_t*)dst)[i] = ((const volatile uint8_t*)src)[i];
 }
 
-static void shm_write(volatile void* dst, const void* src, size_t bytes)
+void shm_write(volatile void* dst, const void* src, size_t bytes)
 {
     size_t n = bytes / 4, i;
     volatile uint32_t* d = dst;
@@ -99,7 +103,7 @@ static void shm_write(volatile void* dst, const void* src, size_t bytes)
 }
 
 /* Normal-memory view of the block's text field. */
-static const char* sh_text_in(void)
+const char* sh_text_in(void)
 {
     if (!poll_transport)
         return sh->text;
@@ -108,7 +112,7 @@ static const char* sh_text_in(void)
     return bounceText;
 }
 
-static void sh_text_out(const char* s)
+void sh_text_out(const char* s)
 {
     if (!poll_transport) {
         snprintf(sh->text, BRIDGE_MAX_TEXT, "%s", s);
@@ -150,17 +154,32 @@ static intptr_t hostCallback(Vst2Effect* e, int32_t opcode, int32_t index, intpt
     }
 }
 
+static int32_t vst2Command(uint32_t cmd);
+
 static int cmdOpen(void)
 {
-    const char* path = sh_text_in();
+    char path[BRIDGE_MAX_TEXT];
+    snprintf(path, sizeof path, "%s", sh_text_in());
     library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!library) {
         fprintf(stderr, "bridge: dlopen %s: %s\n", path, dlerror());
         return -1;
     }
+    /* Format detection by entry symbol: clap_entry means a CLAP
+     * plug-in (bridge_clap.c), VSTPluginMain a VST2 one. An image
+     * exporting both is hosted as CLAP. */
+    if (dlsym(library, "clap_entry")) {
+        if (clap_open(library, path) == 0) {
+            clapMode = 1;
+            return 0;
+        }
+        dlclose(library);
+        library = NULL;
+        return -1;
+    }
     Vst2EntryPoint entry = (Vst2EntryPoint)dlsym(library, "VSTPluginMain");
     if (!entry) {
-        fprintf(stderr, "bridge: %s has no VSTPluginMain\n", path);
+        fprintf(stderr, "bridge: %s has no VSTPluginMain or clap_entry\n", path);
         dlclose(library);
         library = NULL;
         return -1;
@@ -193,6 +212,7 @@ static int cmdOpen(void)
     sh->i3 = effect->uniqueId;
     sh->i4 = effect->numPrograms;
     sh->i5 = effect->initialDelay;
+    sh->i6 = BRIDGE_FORMAT_VST2;
     char name[64] = { 0 };
     effect->dispatcher(effect, VST2_OP_GET_EFFECT_NAME, 0, 0, name, 0.0f);
     sh_text_out(name);
@@ -298,11 +318,53 @@ static int cmdGetState(void)
     return 0;
 }
 
+/* --describe PLUGIN: print the plug-in's format and identity, then
+ * exit. Used by the tests and for manual inspection; cab-manager
+ * verifies payload formats by scanning the ELF symbol table instead
+ * (it must also work on hosts without qemu-user). No shared memory
+ * involved. */
+static int describePlugin(const char* path)
+{
+    void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        fprintf(stderr, "bridge: dlopen %s: %s\n", path, dlerror());
+        return 1;
+    }
+    int rc = 1;
+    if (dlsym(lib, "clap_entry")) {
+        rc = clap_describe(lib, path) == 0 ? 0 : 1;
+    } else {
+        Vst2EntryPoint entryPt = (Vst2EntryPoint)dlsym(lib, "VSTPluginMain");
+        if (entryPt) {
+            Vst2Effect* e = entryPt(hostCallback);
+            if (e && e->magic == VST2_MAGIC) {
+                char name[64] = { 0 };
+                e->dispatcher(e, VST2_OP_OPEN, 0, 0, NULL, 0.0f);
+                e->dispatcher(e, VST2_OP_GET_EFFECT_NAME, 0, 0, name, 0.0f);
+                printf("format: vst2\nuid: %08x\nname: %s\n", (uint32_t)e->uniqueId, name);
+                e->dispatcher(e, VST2_OP_CLOSE, 0, 0, NULL, 0.0f);
+                rc = 0;
+            }
+        }
+    }
+    dlclose(lib);
+    if (rc)
+        fprintf(stderr, "bridge: %s: neither a CLAP nor a VST2 plug-in\n", path);
+    return rc;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: bridge_aarch64 FD | --map PATH [WAKE_TTY]\n");
+        fprintf(stderr, "usage: bridge_aarch64 FD | --map PATH [WAKE_TTY] | --describe PLUGIN\n");
         return 2;
+    }
+    if (!strcmp(argv[1], "--describe")) {
+        if (argc < 3) {
+            fprintf(stderr, "usage: bridge_aarch64 --describe PLUGIN\n");
+            return 2;
+        }
+        return describePlugin(argv[2]) ? 1 : 0;
     }
     size_t size = sizeof(BridgeShared);
     if (!strcmp(argv[1], "--map")) {
@@ -387,148 +449,23 @@ int main(int argc, char** argv)
         }
         handled = req;
 
-        int32_t result = -1;
         uint32_t cmd = sh->command;
-        switch (cmd) {
-        case BRIDGE_CMD_OPEN:
-            result = cmdOpen();
-            break;
-        case BRIDGE_CMD_SET_RATE_BLOCK:
-            sampleRate = sh->f0;
-            blockSize = sh->i0;
-            if (effect) {
-                effect->dispatcher(effect, VST2_OP_SET_SAMPLE_RATE, 0, 0, NULL, sampleRate);
-                effect->dispatcher(effect, VST2_OP_SET_BLOCK_SIZE, 0, blockSize, NULL, 0.0f);
-            }
-            result = 0;
-            break;
-        case BRIDGE_CMD_MAINS:
-            if (effect) {
-                if (sh->i0) {
-                    effect->dispatcher(effect, VST2_OP_MAINS_CHANGED, 0, 1, NULL, 0.0f);
-                    effect->dispatcher(effect, VST2_OP_START_PROCESS, 0, 0, NULL, 0.0f);
-                } else {
-                    effect->dispatcher(effect, VST2_OP_STOP_PROCESS, 0, 0, NULL, 0.0f);
-                    effect->dispatcher(effect, VST2_OP_MAINS_CHANGED, 0, 0, NULL, 0.0f);
-                }
-            }
-            result = 0;
-            break;
-        case BRIDGE_CMD_PROCESS:
-            if (effect) result = cmdProcess();
-            break;
-        case BRIDGE_CMD_GET_PARAM:
-            if (effect) { sh->f0 = effect->getParameter(effect, sh->i0); result = 0; }
-            break;
-        case BRIDGE_CMD_SET_PARAM:
-            if (effect) { effect->setParameter(effect, sh->i0, sh->f0); result = 0; }
-            break;
-        case BRIDGE_CMD_PARAM_NAME:
-            if (effect) result = cmdParamText(VST2_OP_GET_PARAM_NAME);
-            break;
-        case BRIDGE_CMD_PARAM_LABEL:
-            if (effect) result = cmdParamText(VST2_OP_GET_PARAM_LABEL);
-            break;
-        case BRIDGE_CMD_PARAM_DISPLAY:
-            if (effect) result = cmdParamText(VST2_OP_GET_PARAM_DISPLAY);
-            break;
-        case BRIDGE_CMD_GET_STATE:
-            if (effect) result = cmdGetState();
-            break;
-        case BRIDGE_CMD_SET_STATE:
-            if (effect) {
-                /* VST2 defines no reliable verdict for effSetChunk:
-                 * JUCE plug-ins apply the chunk and return 0. Report
-                 * delivery success; the host rescan picks up values. */
-                uint32_t n = sh->dataSize;
-                if (n > BRIDGE_MAX_DATA)
-                    n = BRIDGE_MAX_DATA;
-                const void* chunk = sh->data;
-                if (poll_transport) {
-                    shm_read(bounceData, sh->data, n);
-                    chunk = bounceData;
-                }
-                effect->dispatcher(effect, VST2_OP_SET_CHUNK, sh->i0,
-                                   n, (void*)chunk, 0.0f);
-                result = 0;
-            }
-            break;
-        case BRIDGE_CMD_PROGRAM_NAME:
-            if (effect) {
-                char buf[64] = { 0 };
-                intptr_t r = effect->dispatcher(effect, VST2_OP_GET_PROGRAM_NAME_INDEXED,
-                                                sh->i0, 0, buf, 0.0f);
-                if (r <= 0 || !buf[0])
-                    snprintf(buf, sizeof buf, "Program %d", (int)sh->i0 + 1);
-                sh_text_out(buf);
-                result = 0;
-            }
-            break;
-        case BRIDGE_CMD_SET_PROGRAM:
-            if (effect) {
-                effect->dispatcher(effect, VST2_OP_SET_PROGRAM, 0, sh->i0, NULL, 0.0f);
-                result = 0;
-            }
-            break;
-        case BRIDGE_CMD_GET_PROGRAM:
-            if (effect)
-                result = (int32_t)effect->dispatcher(effect, VST2_OP_GET_PROGRAM,
-                                                     0, 0, NULL, 0.0f);
-            break;
-        case BRIDGE_CMD_GET_LATENCY:
-            /* Read live: JUCE plug-ins update initialDelay during
-             * prepareToPlay/resume, after OPEN. */
-            if (effect)
-                result = effect->initialDelay;
-            break;
-        case BRIDGE_CMD_PROBE_TEXT:
-            if (effect) {
-                /* Atomic display-text probe: set, read back, read display,
-                 * restore -- all inside this one command, so no other
-                 * command (automation, processing) can interleave. */
-                float old = effect->getParameter(effect, sh->i0);
-                effect->setParameter(effect, sh->i0, sh->f0);
-                sh->f1 = effect->getParameter(effect, sh->i0);
-                char buf[128] = { 0 };
-                effect->dispatcher(effect, VST2_OP_GET_PARAM_DISPLAY, sh->i0, 0, buf, 0.0f);
-                sh_text_out(buf);
-                effect->setParameter(effect, sh->i0, old);
-                result = 0;
-            }
-            break;
-        case BRIDGE_CMD_PROBE_PARSE:
-            if (effect) {
-                /* Atomic text parse: effString2Parameter sets the parameter
-                 * as a side effect; read value + display, then restore. */
-                const char* input = sh_text_in();
-                float old = effect->getParameter(effect, sh->i0);
-                intptr_t r = effect->dispatcher(effect, VST2_OP_STRING_TO_PARAMETER,
-                                                sh->i0, 0, (void*)input, 0.0f);
-                sh->f1 = effect->getParameter(effect, sh->i0);
-                char buf[128] = { 0 };
-                effect->dispatcher(effect, VST2_OP_GET_PARAM_DISPLAY, sh->i0, 0, buf, 0.0f);
-                sh_text_out(buf);
-                effect->setParameter(effect, sh->i0, old);
-                result = (int32_t)r;
-            }
-            break;
-        case BRIDGE_CMD_TAIL_SIZE:
-            if (effect)
-                result = (int32_t)effect->dispatcher(effect, VST2_OP_GET_TAIL_SIZE,
-                                                     0, 0, NULL, 0.0f);
-            break;
-        case BRIDGE_CMD_CLOSE:
-            if (effect) {
-                effect->dispatcher(effect, VST2_OP_CLOSE, 0, 0, NULL, 0.0f);
-                effect = NULL;
-            }
-            if (library) { dlclose(library); library = NULL; }
-            result = 0;
-            break;
-        default:
-            break;
+        int32_t result = clapMode ? clap_command(cmd) : vst2Command(cmd);
+        /* Deferred guest -> host requests (CLAP host callbacks) ride
+         * along with the reply. Invariant: the guest ORs bits only while
+         * executing a command (after acquire-loading the new request),
+         * and the host exchanges the word to zero only after
+         * acquire-observing that command's reply and before publishing
+         * the next request -- so the two never overlap and the
+         * non-atomic RMW here is safe. Any future out-of-band harvester
+         * would break this and must make the access atomic. */
+        uint32_t reqs = clap_take_requests();
+        if (reqs)
+            sh->hostRequests |= reqs;
+        if (cmd == BRIDGE_CMD_CLOSE && library) {
+            dlclose(library);
+            library = NULL;
         }
-
         sh->result = result;
         __atomic_store_n(&sh->reply, handled, __ATOMIC_RELEASE);
         if (!poll_transport)
@@ -539,4 +476,150 @@ int main(int argc, char** argv)
 
     munmap(sh, size);
     return 0;
+}
+
+/* VST2 command dispatch, extracted from the main loop so CLAP mode
+ * dispatches through clap_command() instead. */
+static int32_t vst2Command(uint32_t cmd)
+{
+    int32_t result = -1;
+    switch (cmd) {
+    case BRIDGE_CMD_OPEN:
+        result = cmdOpen();
+        break;
+    case BRIDGE_CMD_SET_RATE_BLOCK:
+        sampleRate = sh->f0;
+        blockSize = sh->i0;
+        if (effect) {
+            effect->dispatcher(effect, VST2_OP_SET_SAMPLE_RATE, 0, 0, NULL, sampleRate);
+            effect->dispatcher(effect, VST2_OP_SET_BLOCK_SIZE, 0, blockSize, NULL, 0.0f);
+        }
+        result = 0;
+        break;
+    case BRIDGE_CMD_MAINS:
+        if (effect) {
+            if (sh->i0) {
+                effect->dispatcher(effect, VST2_OP_MAINS_CHANGED, 0, 1, NULL, 0.0f);
+                effect->dispatcher(effect, VST2_OP_START_PROCESS, 0, 0, NULL, 0.0f);
+            } else {
+                effect->dispatcher(effect, VST2_OP_STOP_PROCESS, 0, 0, NULL, 0.0f);
+                effect->dispatcher(effect, VST2_OP_MAINS_CHANGED, 0, 0, NULL, 0.0f);
+            }
+        }
+        result = 0;
+        break;
+    case BRIDGE_CMD_PROCESS:
+        if (effect) result = cmdProcess();
+        break;
+    case BRIDGE_CMD_GET_PARAM:
+        if (effect) { sh->f0 = effect->getParameter(effect, sh->i0); result = 0; }
+        break;
+    case BRIDGE_CMD_SET_PARAM:
+        if (effect) { effect->setParameter(effect, sh->i0, sh->f0); result = 0; }
+        break;
+    case BRIDGE_CMD_PARAM_NAME:
+        if (effect) result = cmdParamText(VST2_OP_GET_PARAM_NAME);
+        break;
+    case BRIDGE_CMD_PARAM_LABEL:
+        if (effect) result = cmdParamText(VST2_OP_GET_PARAM_LABEL);
+        break;
+    case BRIDGE_CMD_PARAM_DISPLAY:
+        if (effect) result = cmdParamText(VST2_OP_GET_PARAM_DISPLAY);
+        break;
+    case BRIDGE_CMD_GET_STATE:
+        if (effect) result = cmdGetState();
+        break;
+    case BRIDGE_CMD_SET_STATE:
+        if (effect) {
+            /* VST2 defines no reliable verdict for effSetChunk:
+             * JUCE plug-ins apply the chunk and return 0. Report
+             * delivery success; the host rescan picks up values. */
+            uint32_t n = sh->dataSize;
+            if (n > BRIDGE_MAX_DATA)
+                n = BRIDGE_MAX_DATA;
+            const void* chunk = sh->data;
+            if (poll_transport) {
+                shm_read(bounceData, sh->data, n);
+                chunk = bounceData;
+            }
+            effect->dispatcher(effect, VST2_OP_SET_CHUNK, sh->i0,
+                               n, (void*)chunk, 0.0f);
+            result = 0;
+        }
+        break;
+    case BRIDGE_CMD_PROGRAM_NAME:
+        if (effect) {
+            char buf[64] = { 0 };
+            intptr_t r = effect->dispatcher(effect, VST2_OP_GET_PROGRAM_NAME_INDEXED,
+                                            sh->i0, 0, buf, 0.0f);
+            if (r <= 0 || !buf[0])
+                snprintf(buf, sizeof buf, "Program %d", (int)sh->i0 + 1);
+            sh_text_out(buf);
+            result = 0;
+        }
+        break;
+    case BRIDGE_CMD_SET_PROGRAM:
+        if (effect) {
+            effect->dispatcher(effect, VST2_OP_SET_PROGRAM, 0, sh->i0, NULL, 0.0f);
+            result = 0;
+        }
+        break;
+    case BRIDGE_CMD_GET_PROGRAM:
+        if (effect)
+            result = (int32_t)effect->dispatcher(effect, VST2_OP_GET_PROGRAM,
+                                                 0, 0, NULL, 0.0f);
+        break;
+    case BRIDGE_CMD_GET_LATENCY:
+        /* Read live: JUCE plug-ins update initialDelay during
+         * prepareToPlay/resume, after OPEN. */
+        if (effect)
+            result = effect->initialDelay;
+        break;
+    case BRIDGE_CMD_PROBE_TEXT:
+        if (effect) {
+            /* Atomic display-text probe: set, read back, read display,
+             * restore -- all inside this one command, so no other
+             * command (automation, processing) can interleave. */
+            float old = effect->getParameter(effect, sh->i0);
+            effect->setParameter(effect, sh->i0, sh->f0);
+            sh->f1 = effect->getParameter(effect, sh->i0);
+            char buf[128] = { 0 };
+            effect->dispatcher(effect, VST2_OP_GET_PARAM_DISPLAY, sh->i0, 0, buf, 0.0f);
+            sh_text_out(buf);
+            effect->setParameter(effect, sh->i0, old);
+            result = 0;
+        }
+        break;
+    case BRIDGE_CMD_PROBE_PARSE:
+        if (effect) {
+            /* Atomic text parse: effString2Parameter sets the parameter
+             * as a side effect; read value + display, then restore. */
+            const char* input = sh_text_in();
+            float old = effect->getParameter(effect, sh->i0);
+            intptr_t r = effect->dispatcher(effect, VST2_OP_STRING_TO_PARAMETER,
+                                            sh->i0, 0, (void*)input, 0.0f);
+            sh->f1 = effect->getParameter(effect, sh->i0);
+            char buf[128] = { 0 };
+            effect->dispatcher(effect, VST2_OP_GET_PARAM_DISPLAY, sh->i0, 0, buf, 0.0f);
+            sh_text_out(buf);
+            effect->setParameter(effect, sh->i0, old);
+            result = (int32_t)r;
+        }
+        break;
+    case BRIDGE_CMD_TAIL_SIZE:
+        if (effect)
+            result = (int32_t)effect->dispatcher(effect, VST2_OP_GET_TAIL_SIZE,
+                                                 0, 0, NULL, 0.0f);
+        break;
+    case BRIDGE_CMD_CLOSE:
+        if (effect) {
+            effect->dispatcher(effect, VST2_OP_CLOSE, 0, 0, NULL, 0.0f);
+            effect = NULL;
+        }
+        result = 0;
+        break;
+    default:
+        break;
+    }
+    return result;
 }

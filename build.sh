@@ -36,18 +36,26 @@ fi
 build_local() {
     mkdir -p build/aarch64 build/x86_64
     echo "== aarch64 side (runs under qemu-user) =="
-    "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -o build/aarch64/bridge_aarch64 src/bridge/bridge_main.c -ldl
+    "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -Isrc/bridge -Ivendor/clap/include \
+        -o build/aarch64/bridge_aarch64 \
+        src/bridge/bridge_main.c src/bridge/bridge_clap.c -ldl
     "$AARCH64_CC" -O2 -Wall -Wextra -fPIC -shared -Iinclude -o build/aarch64/test_gain.so tests/test_plugin.c
+    "$AARCH64_CC" -O2 -Wall -Wextra -fPIC -shared -Ivendor/clap/include \
+        -o build/aarch64/test_gain.clap tests/clap_test_plugin.c
     "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -o build/aarch64/layout_dump tests/layout_dump.c
     echo "== x86_64 side (native) =="
     "$CC" -O2 -Wall -Wextra -fPIC -shared -Iinclude -o build/x86_64/test_gain.so tests/test_plugin.c
     "$CC" -O2 -Wall -Wextra -Iinclude -o build/x86_64/layout_dump tests/layout_dump.c
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Iinclude -Isrc/host \
         -o build/x86_64/test_host tests/test_host.cpp src/host/bridge_instance.cpp -ldl
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Iinclude -Isrc/host -Ivendor/clap/include \
+        -o build/x86_64/test_host_clap tests/test_host_clap.cpp src/host/bridge_instance.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -fPIC -shared -Iinclude -Isrc/host -Ivendor/clap/include \
         -o build/x86_64/clap-arm64-bridge.clap src/host/clap_entry.cpp src/host/bridge_instance.cpp -ldl -lpthread
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
         -o build/x86_64/clap_host_test tests/clap_host_test.cpp -ldl
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
+        -o build/x86_64/clap_frontend_clap_test tests/clap_frontend_clap_test.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
         -o build/x86_64/state_tool tests/state_tool.cpp -ldl
     # The .clap looks for bridge_aarch64 next to itself by default.
@@ -75,6 +83,20 @@ run_tests() {
     ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap
     echo "== state transfer round trip =="
     ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
+    echo "== bridge end-to-end test (CLAP guest) =="
+    ./build/x86_64/test_host_clap "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/test_gain.clap"
+    echo "== bridge end-to-end test (CLAP guest, polling transport) =="
+    rm -f build/poll-shm-clap.bin
+    ./build/x86_64/test_host_clap "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/test_gain.clap" - "$PWD/build/poll-shm-clap.bin"
+    echo "== CLAP front-end test (CLAP guest) =="
+    CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
+    CAB_CLAP_ID="dev.clap-arm64-bridge.test-clap" \
+        ./build/x86_64/clap_frontend_clap_test ./build/x86_64/clap-arm64-bridge.clap
+    echo "== state transfer round trip (CLAP guest) =="
+    CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
+        ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
 }
 
 build_manager() {
@@ -105,6 +127,9 @@ build_windows() {
     "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ \
         -Iinclude -Isrc/host \
         -o build/windows/win-test.exe tests/test_host.cpp src/host/bridge_instance.cpp -lws2_32
+    "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ \
+        -Iinclude -Isrc/host -Ivendor/clap/include \
+        -o build/windows/test_host_clap.exe tests/test_host_clap.cpp src/host/bridge_instance.cpp -lws2_32
     x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Iinclude \
         -o build/windows/layout_dump.exe tests/layout_dump.c
     # The protocol struct must lay out identically on Windows too; run the

@@ -15,10 +15,12 @@
 int main(void)
 {
     printf("sizeof(BridgeMidiEvent)=%zu\n", sizeof(BridgeMidiEvent));
+    printf("sizeof(BridgeClapEvent)=%zu\n", sizeof(BridgeClapEvent));
     printf("sizeof(BridgeShared)=%zu\n", sizeof(BridgeShared));
     P(magic); P(request); P(reply); P(command); P(result);
     P(f0); P(d0); P(d1); P(i0); P(i1); P(i2); P(i3);
     P(frames); P(numEvents); P(dataSize); P(text); P(events);
     P(inputs); P(outputs); P(data);
+    P(hostRequests); P(i6); P(i7); P(u0); P(u1); P(clapEvents);
     return 0;
 }

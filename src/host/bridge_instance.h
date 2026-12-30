@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later
- * clap-arm64-bridge -- run aarch64 VST2 plug-ins on a foreign-arch host. */
+ * clap-arm64-bridge -- run aarch64 VST2 and CLAP plug-ins on a foreign-arch host. */
 #pragma once
 
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "bridge_protocol.h"
 
 namespace cab {
 
@@ -16,6 +18,24 @@ struct BridgeInfo {
     int32_t uniqueId = 0;
     int32_t numPrograms = 0;
     int32_t initialDelay = 0;
+    int32_t format = BRIDGE_FORMAT_VST2; /* BridgeFormat, from OPEN's i6 */
+    std::string name;
+};
+
+/* CLAP guest mode parameter info, from BRIDGE_CMD_CLAP_PARAM_INFO. */
+struct ClapParamInfo {
+    uint32_t id = 0;
+    uint32_t flags = 0;
+    double minValue = 0.0, maxValue = 1.0, defaultValue = 0.0;
+    uint64_t cookie = 0; /* opaque bits; only the guest dereferences them */
+    std::string name;
+};
+
+/* CLAP guest mode note port info, from BRIDGE_CMD_NOTE_PORT_INFO. */
+struct NotePortInfo {
+    uint32_t id = 0;
+    uint32_t supportedDialects = 0;
+    uint32_t preferredDialect = 0;
     std::string name;
 };
 
@@ -24,8 +44,11 @@ struct MidiEvent {
     uint8_t data[4];
 };
 
-/* One aarch64 VST2 plug-in running in a qemu-user bridge process,
- * driven over the shared-memory protocol in bridge_protocol.h.
+/* One aarch64 plug-in (VST2 or CLAP) running in a qemu-user bridge
+ * process, driven over the shared-memory protocol in
+ * bridge_protocol.h. The guest detects the format by entry symbol
+ * and reports it in OPEN's i6; the CLAP-mode methods below are only
+ * valid when info.format == BRIDGE_FORMAT_CLAP.
  * All methods take the instance lock, so the audio thread and the
  * main thread may call them concurrently (a command round trip is
  * serialized; a lock-free multi-queue protocol is future work). */
@@ -97,6 +120,13 @@ public:
                  const MidiEvent* events, int32_t numEvents,
                  bool playing, double ppqPos, bool ppqValid, double tempo,
                  double songSeconds);
+    /* CLAP guest mode: same transport fields, but the events are
+     * BridgeClapEvent slots (note ids, double velocities, param ids and
+     * cookies survive) instead of 4-byte MIDI messages. */
+    void processClap(const float* const* inputs, float* const* outputs, int32_t frames,
+                     const BridgeClapEvent* events, int32_t numEvents,
+                     bool playing, double ppqPos, bool ppqValid, double tempo,
+                     double songSeconds);
     float getParam(int32_t index);
     /* Returns false when the command failed or the bridge died. */
     bool setParam(int32_t index, float value);
@@ -123,6 +153,28 @@ public:
     int32_t tailSize();
     /* effString2Parameter via probeParamParse (atomic variant). */
     void close();
+
+    /* ---- CLAP guest mode (info.format == BRIDGE_FORMAT_CLAP) ---- */
+    int32_t clapParamCount();
+    bool clapParamInfo(int32_t index, ClapParamInfo& out);
+    bool clapParamGet(uint32_t id, double& outValue);
+    /* Delivered through the guest plug-in's params flush. */
+    bool clapParamSet(uint32_t id, double value);
+    std::string clapParamValueToText(uint32_t id, double value);
+    bool clapParamTextToValue(uint32_t id, const std::string& text, double& outValue);
+    bool activate(double sampleRate, int32_t minFrames, int32_t maxFrames);
+    bool deactivate();
+    bool startProcess();
+    bool stopProcess();
+    bool reset();
+    int32_t notePortCount(bool isInput);
+    bool notePortInfo(int32_t index, bool isInput, NotePortInfo& out);
+    /* The guest plug-in's own id (CLAP id string). */
+    std::string pluginId();
+    /* Deferred guest -> host request bits (BridgeHostRequest) accumulated
+     * since the last call; the transport harvests them after every
+     * command reply. */
+    uint32_t takeHostRequests();
 
 private:
     struct Impl;

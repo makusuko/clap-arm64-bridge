@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later
- * clap-arm64-bridge -- run aarch64 VST2 plug-ins on a foreign-arch host.
+ * clap-arm64-bridge -- run aarch64 VST2 and CLAP plug-ins on a foreign-arch host.
  *
  * The CLAP front-end: a native x86_64 CLAP plug-in that hosts one
- * aarch64 VST2 plug-in in a qemu-user bridge process. The DAW sees a
- * native CLAP; the audio runs emulated on the other side of the
- * shared-memory protocol (bridge_protocol.h).
+ * aarch64 plug-in (VST2 or CLAP, detected by the guest on OPEN) in a
+ * qemu-user bridge process. The DAW sees a native CLAP; the audio runs
+ * emulated on the other side of the shared-memory protocol
+ * (bridge_protocol.h). CLAP guests keep their own parameter ids,
+ * ranges, note ids and state blobs; VST2 guests are translated
+ * (normalized params, 4-byte MIDI events, programs as presets).
  *
  * Configuration, through environment variables (a bridged plug-in has
  * no GUI of its own to ask for paths yet):
@@ -26,6 +29,7 @@
 #include <clap/universal-plugin-id.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -88,6 +92,9 @@ std::string ownDir()
  *   uid = 54365736            (the plug-in's real VST2 uniqueId, hex; makes
  *                              the CLAP plug-in id match the MPC identity so
  *                              projects transfer)
+ *   clap_id = com.example.p   (CLAP guest: the plug-in's own CLAP id, used
+ *                              verbatim as the front-end id; cab-manager
+ *                              fills it from the guest descriptor)
  *   id = catalog-id           (fallback id suffix when uid is absent)
  *   name = Display Name      (overrides the CLAP plug-in name)
  *   runtime = C:\\...\\ClapARMBridge\\runtime   (Windows: dir with
@@ -101,7 +108,7 @@ std::string ownDir()
  * The CAB_* environment variables override the sidecar, which keeps the
  * single-plug-in test setup working without any files. */
 struct Settings {
-    std::string pluginPath, qemu, sysroot, bridgeBin, uid, id, name, runtime;
+    std::string pluginPath, qemu, sysroot, bridgeBin, uid, clapId, id, name, runtime;
 };
 
 static Settings g_settings;
@@ -135,6 +142,7 @@ static bool loadSidecar(const std::string& path, Settings& out)
         else if (key == "sysroot") out.sysroot = val;
         else if (key == "qemu") out.qemu = val;
         else if (key == "uid") out.uid = val;
+        else if (key == "clap_id") out.clapId = val;
         else if (key == "id") out.id = val;
         else if (key == "name") out.name = val;
         else if (key == "runtime") out.runtime = val;
@@ -483,11 +491,18 @@ static clap_preset_discovery_provider_descriptor g_providerDescriptor {};
 
 static void initDescriptor()
 {
-    /* The CLAP id carries the plug-in's real VST2 uid when known, so the
-     * host plug-in keeps the MPC plug-in's identity across projects. */
-    g_idSuffix = !g_settings.uid.empty() ? g_settings.uid : g_settings.id;
-    g_descriptorId = g_idSuffix.empty() ? "dev.clap-arm64-bridge"
-                                        : "dev.clap-arm64-bridge." + g_idSuffix;
+    /* Identity: a CLAP guest keeps its own CLAP id (sidecar clap_id,
+     * filled by cab-manager from the plug-in descriptor) so projects
+     * transfer with the exact identity; VST2 guests use the uid-derived
+     * scheme, which carries the MPC plug-in's uniqueId. */
+    if (!g_settings.clapId.empty()) {
+        g_idSuffix = g_settings.clapId;
+        g_descriptorId = g_settings.clapId;
+    } else {
+        g_idSuffix = !g_settings.uid.empty() ? g_settings.uid : g_settings.id;
+        g_descriptorId = g_idSuffix.empty() ? "dev.clap-arm64-bridge"
+                                            : "dev.clap-arm64-bridge." + g_idSuffix;
+    }
     g_descriptorName = !g_settings.name.empty() ? g_settings.name
                        : !g_settings.id.empty()  ? g_settings.id
                                                  : "clap-arm64-bridge";
@@ -498,8 +513,8 @@ static void initDescriptor()
     g_descriptor.url = "";
     g_descriptor.manual_url = "";
     g_descriptor.support_url = "";
-    g_descriptor.version = "0.5.0";
-    g_descriptor.description = "Hosts one aarch64 VST2 plug-in in a qemu-user bridge process";
+    g_descriptor.version = "0.6.0";
+    g_descriptor.description = "Hosts one aarch64 VST2 or CLAP plug-in in a qemu-user bridge process";
     g_descriptor.features = pluginFeatures;
 
     /* Presets: the plug-in's VST2 programs, exposed through a PLUGIN-kind
@@ -516,7 +531,12 @@ static void initDescriptor()
 
 struct ParamCache {
     std::string name;
-    float defaultValue = 0.0f;
+    float defaultValue = 0.0f; /* VST2 mode (normalized) */
+    /* CLAP mode: real ids, ranges and flags from the guest. */
+    uint32_t id = 0;
+    uint32_t flags = 0;
+    double minValue = 0.0, maxValue = 1.0, defaultValueClap = 0.0;
+    uint64_t cookie = 0; /* opaque bits; only the guest dereferences them */
 };
 
 struct Plugin {
@@ -524,7 +544,14 @@ struct Plugin {
     cab::BridgeInstance* bridge = nullptr;
     std::string vmTempDir; /* macOS: per-instance VM temp dir to remove */
     cab::BridgeInfo info;
+    bool clapMode = false; /* info.format == BRIDGE_FORMAT_CLAP */
     std::vector<ParamCache> params;
+    /* CLAP mode: note input ports mirrored from the guest. */
+    std::vector<cab::NotePortInfo> notePorts;
+    /* Main-thread work queued by the audio thread (rescan/latency bits
+     * cannot be performed on the audio thread). Atomic: the audio
+     * thread or-s in bits while the main thread exchanges them out. */
+    std::atomic<uint32_t> pendingMainRequests { 0 };
     /* Lazily built display-text -> value maps, for plug-ins that cannot
      * parse their own enum texts (effString2Parameter returns 0). */
     std::vector<std::map<std::string, double>> textMaps;
@@ -541,6 +568,116 @@ struct Plugin {
 
     static Plugin* self(const clap_plugin* p) { return static_cast<Plugin*>(p->plugin_data); }
 };
+
+/* Guest-reported counts are plug-in-controlled: clamp them before they
+ * reach vector::resize or loop bounds (a bad count must not throw out
+ * of a C ABI callback into the DAW). */
+static const int32_t MAX_GUEST_COUNT = 65536;
+
+/* Re-pull the CLAP parameter list from the guest (count, ids, ranges,
+ * flags, cookies). Used at init and when the guest requests an info
+ * rescan; cookies are invalidated by such rescans, so they are
+ * refreshed here too. */
+static bool refreshClapParams(Plugin* self)
+{
+    int32_t count = self->bridge->clapParamCount();
+    if (count < 0 || count > MAX_GUEST_COUNT)
+        return false;
+    self->params.resize((size_t)count);
+    for (int32_t i = 0; i < count; i++) {
+        cab::ClapParamInfo ci;
+        if (!self->bridge->clapParamInfo(i, ci))
+            return false;
+        ParamCache& p = self->params[(size_t)i];
+        p.name = ci.name;
+        p.id = ci.id;
+        p.flags = ci.flags;
+        p.minValue = ci.minValue;
+        p.maxValue = ci.maxValue;
+        p.defaultValueClap = ci.defaultValue;
+        p.cookie = ci.cookie;
+    }
+    return true;
+}
+
+/* Request bits that are main-thread work; the audio thread queues
+ * them, pluginOnMainThread performs them. */
+static const uint32_t MAIN_THREAD_REQ_BITS =
+    BRIDGE_REQ_PARAMS_RESCAN_VALUES | BRIDGE_REQ_PARAMS_RESCAN_INFO |
+    BRIDGE_REQ_PARAMS_CLEAR | BRIDGE_REQ_LATENCY_CHANGED;
+
+/* After a process call (audio thread): perform the thread-safe host
+ * requests directly (CLAP marks request_callback/restart/process
+ * [thread-safe]) and queue the rest for the main thread. */
+static void drainAudioThreadRequests(Plugin* self)
+{
+    if (!self->bridge)
+        return;
+    uint32_t reqs = self->bridge->takeHostRequests();
+    if (!reqs)
+        return;
+    /* Queue the main-thread bits BEFORE calling request_callback: the
+     * host may run on_main_thread reentrantly or concurrently, and the
+     * reentered drainMainThreadRequests must already see them. */
+    self->pendingMainRequests.fetch_or(reqs & MAIN_THREAD_REQ_BITS,
+                                       std::memory_order_relaxed);
+    if (self->host) {
+        if (reqs & BRIDGE_REQ_CALLBACK)
+            self->host->request_callback(self->host);
+        if (reqs & BRIDGE_REQ_RESTART)
+            self->host->request_restart(self->host);
+        if (reqs & BRIDGE_REQ_PROCESS)
+            self->host->request_process(self->host);
+    }
+}
+
+/* Main thread: perform the deferred guest requests. request_callback
+ * may reenter pluginOnMainThread (CLAP allows both immediate and
+ * queued execution); the pending words are cleared first, so the
+ * reentry is a no-op. */
+static void drainMainThreadRequests(Plugin* self)
+{
+    uint32_t reqs = self->pendingMainRequests.exchange(0, std::memory_order_acq_rel);
+    if (self->bridge)
+        reqs |= self->bridge->takeHostRequests();
+    if (!reqs)
+        return;
+    if (self->host) {
+        if (reqs & BRIDGE_REQ_CALLBACK)
+            self->host->request_callback(self->host);
+        if (reqs & BRIDGE_REQ_RESTART)
+            self->host->request_restart(self->host);
+        if (reqs & BRIDGE_REQ_PROCESS)
+            self->host->request_process(self->host);
+    }
+    bool rescanValues = (reqs & (BRIDGE_REQ_PARAMS_RESCAN_VALUES | BRIDGE_REQ_PARAMS_CLEAR)) != 0;
+    bool rescanInfo = (reqs & BRIDGE_REQ_PARAMS_RESCAN_INFO) != 0;
+    if (rescanInfo && self->clapMode && self->bridge &&
+        !refreshClapParams(self))
+        fprintf(stderr, "clap-arm64-bridge: warning: param info rescan failed (bridge dead?)\n");
+    if ((rescanValues || rescanInfo) && self->host) {
+        const clap_host_params* hp =
+            (const clap_host_params*)self->host->get_extension(self->host, CLAP_EXT_PARAMS);
+        clap_param_rescan_flags flags = 0;
+        if (rescanValues)
+            flags |= CLAP_PARAM_RESCAN_VALUES;
+        if (rescanInfo)
+            flags |= CLAP_PARAM_RESCAN_INFO;
+        if (hp && hp->rescan)
+            hp->rescan(self->host, flags);
+    }
+    if ((reqs & BRIDGE_REQ_LATENCY_CHANGED) && self->bridge) {
+        int32_t latency = self->bridge->latency();
+        if (latency >= 0)
+            self->info.initialDelay = latency;
+        if (self->host) {
+            const clap_host_latency* hl =
+                (const clap_host_latency*)self->host->get_extension(self->host, CLAP_EXT_LATENCY);
+            if (hl && hl->changed)
+                hl->changed(self->host);
+        }
+    }
+}
 
 bool CLAP_ABI pluginInit(const clap_plugin* plugin)
 {
@@ -575,19 +712,58 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
         if (!retry)
             return false;
     }
-    self->params.resize((size_t)self->info.numParams);
-    self->textMaps.resize((size_t)self->info.numParams);
-    self->textMapsRefined.resize((size_t)self->info.numParams, false);
-    for (size_t i = 0; i < self->params.size(); i++) {
-        self->params[i].name = self->bridge->paramText((int32_t)i, 0);
-        self->params[i].defaultValue = self->bridge->getParam((int32_t)i);
-    }
-    if (!g_settings.uid.empty()) {
-        uint32_t want = (uint32_t)strtoul(g_settings.uid.c_str(), nullptr, 16);
-        if ((uint32_t)self->info.uniqueId != want)
-            fprintf(stderr, "clap-arm64-bridge: warning: sidecar uid %s but %s reports uniqueId %08x\n",
-                    g_settings.uid.c_str(), g_settings.pluginPath.c_str(),
-                    (uint32_t)self->info.uniqueId);
+    /* Guest-reported counts and strings are plug-in-controlled: clamp
+     * them and never let an exception escape this C ABI callback into
+     * the DAW. */
+    try {
+        self->clapMode = self->info.format == BRIDGE_FORMAT_CLAP;
+        if (self->clapMode) {
+            if (!refreshClapParams(self)) {
+                fprintf(stderr, "clap-arm64-bridge: failed to read the CLAP parameter list\n");
+                return false;
+            }
+            int32_t np = self->bridge->notePortCount(true);
+            if (np < 0)
+                fprintf(stderr, "clap-arm64-bridge: warning: note port query failed (bridge dead?)\n");
+            if (np > BRIDGE_MAX_NOTE_PORTS)
+                np = BRIDGE_MAX_NOTE_PORTS;
+            if (np > 0) {
+                self->notePorts.resize((size_t)np);
+                for (int32_t i = 0; i < np; i++) {
+                    if (!self->bridge->notePortInfo(i, true, self->notePorts[(size_t)i])) {
+                        self->notePorts.resize((size_t)i);
+                        break;
+                    }
+                }
+            }
+            /* Identity check: the sidecar clap_id should match the guest. */
+            std::string guestId = self->bridge->pluginId();
+            if (!g_settings.clapId.empty() && !guestId.empty() && guestId != g_settings.clapId)
+                fprintf(stderr, "clap-arm64-bridge: warning: sidecar clap_id %s but %s reports id %s\n",
+                        g_settings.clapId.c_str(), g_settings.pluginPath.c_str(), guestId.c_str());
+            return true;
+        }
+        if (self->info.numParams < 0 || self->info.numParams > MAX_GUEST_COUNT) {
+            fprintf(stderr, "clap-arm64-bridge: bogus parameter count %d\n", self->info.numParams);
+            return false;
+        }
+        self->params.resize((size_t)self->info.numParams);
+        self->textMaps.resize((size_t)self->info.numParams);
+        self->textMapsRefined.resize((size_t)self->info.numParams, false);
+        for (size_t i = 0; i < self->params.size(); i++) {
+            self->params[i].name = self->bridge->paramText((int32_t)i, 0);
+            self->params[i].defaultValue = self->bridge->getParam((int32_t)i);
+        }
+        if (!g_settings.uid.empty()) {
+            uint32_t want = (uint32_t)strtoul(g_settings.uid.c_str(), nullptr, 16);
+            if ((uint32_t)self->info.uniqueId != want)
+                fprintf(stderr, "clap-arm64-bridge: warning: sidecar uid %s but %s reports uniqueId %08x\n",
+                        g_settings.uid.c_str(), g_settings.pluginPath.c_str(),
+                        (uint32_t)self->info.uniqueId);
+        }
+    } catch (const std::exception& e) {
+        fprintf(stderr, "clap-arm64-bridge: init failed: %s\n", e.what());
+        return false;
     }
     return true;
 }
@@ -607,7 +783,6 @@ bool CLAP_ABI pluginActivate(const clap_plugin* plugin, double sampleRate,
                              uint32_t minFrames, uint32_t maxFrames)
 {
     Plugin* self = Plugin::self(plugin);
-    (void)minFrames;
     if (!self->bridge) return false;
     if (maxFrames > BRIDGE_MAX_FRAMES) {
         /* Activation commits to the negotiated range; processing cannot
@@ -616,17 +791,24 @@ bool CLAP_ABI pluginActivate(const clap_plugin* plugin, double sampleRate,
                 maxFrames, BRIDGE_MAX_FRAMES);
         return false;
     }
-    if (!self->bridge->setRateAndBlock((float)sampleRate, (int32_t)maxFrames)) {
-        fprintf(stderr, "clap-arm64-bridge: rate/block setup failed (bridge dead?)\n");
-        return false;
-    }
-    /* Resume here, not in start_processing: JUCE-style plug-ins finalize
-     * initialDelay during resume, and CLAP requires the latency to be
-     * final and constant while active -- the host may query it right
-     * after activate(). Suspension pairs with deactivate(). */
-    if (!self->bridge->setMains(true)) {
-        fprintf(stderr, "clap-arm64-bridge: resume failed (bridge dead?)\n");
-        return false;
+    if (self->clapMode) {
+        if (!self->bridge->activate(sampleRate, (int32_t)minFrames, (int32_t)maxFrames)) {
+            fprintf(stderr, "clap-arm64-bridge: activate failed (bridge dead?)\n");
+            return false;
+        }
+    } else {
+        if (!self->bridge->setRateAndBlock((float)sampleRate, (int32_t)maxFrames)) {
+            fprintf(stderr, "clap-arm64-bridge: rate/block setup failed (bridge dead?)\n");
+            return false;
+        }
+        /* Resume here, not in start_processing: JUCE-style plug-ins finalize
+         * initialDelay during resume, and CLAP requires the latency to be
+         * final and constant while active -- the host may query it right
+         * after activate(). Suspension pairs with deactivate(). */
+        if (!self->bridge->setMains(true)) {
+            fprintf(stderr, "clap-arm64-bridge: resume failed (bridge dead?)\n");
+            return false;
+        }
     }
     int32_t latency = self->bridge->latency();
     if (latency >= 0)
@@ -640,27 +822,49 @@ void CLAP_ABI pluginDeactivate(const clap_plugin* plugin)
     Plugin* self = Plugin::self(plugin);
     self->activated = false;
     self->processing = false;
-    if (self->bridge) self->bridge->setMains(false);
+    if (self->bridge) {
+        if (self->clapMode)
+            self->bridge->deactivate();
+        else
+            self->bridge->setMains(false);
+    }
 }
 
 bool CLAP_ABI pluginStartProcessing(const clap_plugin* plugin)
 {
-    /* VST resume/suspend is paired with activate/deactivate (see
-     * pluginActivate); start/stop only track the CLAP processing state. */
     Plugin* self = Plugin::self(plugin);
     if (!self->bridge || !self->activated) return false;
+    if (self->processing)
+        return true; /* start_processing is [active & !processing] */
+    if (self->clapMode) {
+        if (!self->bridge->startProcess())
+            return false;
+        self->processing = true;
+        return true;
+    }
+    /* VST resume/suspend is paired with activate/deactivate (see
+     * pluginActivate); start/stop only track the CLAP processing state. */
     self->processing = true;
     return true;
 }
 
 void CLAP_ABI pluginStopProcessing(const clap_plugin* plugin)
 {
-    Plugin::self(plugin)->processing = false;
+    Plugin* self = Plugin::self(plugin);
+    if (self->clapMode && self->bridge)
+        self->bridge->stopProcess();
+    self->processing = false;
 }
 
 void CLAP_ABI pluginReset(const clap_plugin* plugin)
 {
     Plugin* self = Plugin::self(plugin);
+    if (self->clapMode) {
+        /* CLAP reset goes straight to the guest plug-in. */
+        if (self->activated && self->bridge && self->bridge->isOpen())
+            self->bridge->reset();
+        return;
+    }
     /* CLAP reset: clear processing state, kill voices, keep parameters.
      * VST2 has no reset opcode; the closest is a suspend/resume cycle,
      * which makes plug-ins release and re-prepare their DSP state
@@ -720,6 +924,91 @@ clap_process_status CLAP_ABI pluginProcess(const clap_plugin* plugin, const clap
         uint32_t n = std::min<uint32_t>(process->audio_outputs[0].channel_count, BRIDGE_MAX_CHANNELS);
         for (uint32_t c = 0; c < n; c++)
             outPtrs[c] = process->audio_outputs[0].data32[c];
+    }
+
+    /* Transport, shared by both guest formats. */
+    bool playing = false, beatsValid = false;
+    double ppq = 0.0, tempo = 120.0;
+    double seconds = std::numeric_limits<double>::quiet_NaN(); /* no timeline */
+    if (process->transport) {
+        playing = (process->transport->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
+        if (process->transport->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) {
+            /* clap_beattime is fixed-point: CLAP_BEATTIME_FACTOR per beat. */
+            ppq = (double)process->transport->song_pos_beats / (double)CLAP_BEATTIME_FACTOR;
+            beatsValid = true;
+        }
+        if (process->transport->flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
+            /* clap_sectime is fixed-point: CLAP_SECTIME_FACTOR per second.
+             * Negative positions (pre-roll, seeks before zero) are valid. */
+            seconds = (double)process->transport->song_pos_seconds / (double)CLAP_SECTIME_FACTOR;
+        if (process->transport->flags & CLAP_TRANSPORT_HAS_TEMPO)
+            tempo = process->transport->tempo;
+    }
+
+    if (self->clapMode) {
+        /* CLAP guest: events cross losslessly (note ids, per-note
+         * channels, double velocities, param ids and cookies); no MIDI
+         * translation, no wildcard expansion. */
+        BridgeClapEvent cev[BRIDGE_MAX_EVENTS];
+        int nc = 0;
+        const clap_input_events* evs = process->in_events;
+        uint32_t ne = evs ? evs->size(evs) : 0;
+        for (uint32_t i = 0; i < ne && nc < BRIDGE_MAX_EVENTS; i++) {
+            const clap_event_header* h = evs->get(evs, i);
+            if (!h || h->space_id != CLAP_CORE_EVENT_SPACE_ID)
+                continue;
+            BridgeClapEvent* e = &cev[nc];
+            memset(e, 0, sizeof *e);
+            e->time = h->time;
+            e->type = h->type;
+            e->flags = h->flags;
+            switch (h->type) {
+            case CLAP_EVENT_NOTE_ON:
+            case CLAP_EVENT_NOTE_OFF:
+            case CLAP_EVENT_NOTE_CHOKE: {
+                if (h->size < sizeof(clap_event_note))
+                    continue; /* malformed event from the host */
+                const clap_event_note* n = reinterpret_cast<const clap_event_note*>(h);
+                e->note_id = n->note_id;
+                e->port_index = n->port_index;
+                e->channel = n->channel;
+                e->key = n->key;
+                e->value = n->velocity;
+                break;
+            }
+            case CLAP_EVENT_PARAM_VALUE: {
+                if (h->size < sizeof(clap_event_param_value))
+                    continue;
+                const clap_event_param_value* pv = reinterpret_cast<const clap_event_param_value*>(h);
+                e->param_id = pv->param_id;
+                e->cookie = (uint64_t)(uintptr_t)pv->cookie;
+                e->note_id = pv->note_id;
+                e->port_index = pv->port_index;
+                e->channel = pv->channel;
+                e->key = pv->key;
+                e->value = pv->value;
+                break;
+            }
+            case CLAP_EVENT_MIDI: {
+                if (h->size < sizeof(clap_event_midi))
+                    continue;
+                const clap_event_midi* m = reinterpret_cast<const clap_event_midi*>(h);
+                e->port_index = m->port_index;
+                memcpy(e->data, m->data, 3);
+                break;
+            }
+            default:
+                continue; /* note expressions, gestures: not bridged */
+            }
+            nc++;
+        }
+        self->bridge->processClap(inPtrs, outPtrs, (int32_t)frames, cev, nc,
+                                  playing, ppq, beatsValid, tempo, seconds);
+        drainAudioThreadRequests(self);
+        /* Check after the call: the process command itself may have
+         * killed the bridge (timeout); processClap zeroes the outputs
+         * in that case. */
+        return self->bridge->isOpen() ? CLAP_PROCESS_CONTINUE : CLAP_PROCESS_ERROR;
     }
 
     cab::MidiEvent midi[BRIDGE_MAX_EVENTS];
@@ -840,24 +1129,6 @@ clap_process_status CLAP_ABI pluginProcess(const clap_plugin* plugin, const clap
         }
     }
 
-    bool playing = false, beatsValid = false;
-    double ppq = 0.0, tempo = 120.0;
-    double seconds = std::numeric_limits<double>::quiet_NaN(); /* no timeline */
-    if (process->transport) {
-        playing = (process->transport->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
-        if (process->transport->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) {
-            /* clap_beattime is fixed-point: CLAP_BEATTIME_FACTOR per beat. */
-            ppq = (double)process->transport->song_pos_beats / (double)CLAP_BEATTIME_FACTOR;
-            beatsValid = true;
-        }
-        if (process->transport->flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
-            /* clap_sectime is fixed-point: CLAP_SECTIME_FACTOR per second.
-             * Negative positions (pre-roll, seeks before zero) are valid. */
-            seconds = (double)process->transport->song_pos_seconds / (double)CLAP_SECTIME_FACTOR;
-        if (process->transport->flags & CLAP_TRANSPORT_HAS_TEMPO)
-            tempo = process->transport->tempo;
-    }
-
     self->bridge->process(inPtrs, outPtrs, (int32_t)frames, midi, nm, playing, ppq, beatsValid,
                           tempo, seconds);
     /* Check after the call: the process command itself may have killed the
@@ -878,6 +1149,28 @@ bool CLAP_ABI paramsGetInfo(const clap_plugin* plugin, uint32_t index, clap_para
     if (index >= self->params.size())
         return false;
     memset(info, 0, sizeof(*info));
+    if (self->clapMode) {
+        const ParamCache& p = self->params[index];
+        info->id = p.id;
+        /* Advertise only what the bridge delivers: per-note/key/
+         * channel/port automation travels in the event carrier, but
+         * modulation (note expressions) is not bridged. */
+        info->flags = p.flags & (CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_PERIODIC |
+                                 CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY |
+                                 CLAP_PARAM_IS_BYPASS | CLAP_PARAM_IS_AUTOMATABLE |
+                                 CLAP_PARAM_IS_AUTOMATABLE_PER_NOTE_ID |
+                                 CLAP_PARAM_IS_AUTOMATABLE_PER_KEY |
+                                 CLAP_PARAM_IS_AUTOMATABLE_PER_CHANNEL |
+                                 CLAP_PARAM_IS_AUTOMATABLE_PER_PORT |
+                                 CLAP_PARAM_IS_ENUM);
+        snprintf(info->name, CLAP_NAME_SIZE, "%s", p.name.c_str());
+        info->module[0] = '\0'; /* module strings are not bridged */
+        info->min_value = p.minValue;
+        info->max_value = p.maxValue;
+        info->default_value = p.defaultValueClap;
+        info->cookie = (void*)(uintptr_t)p.cookie;
+        return true;
+    }
     info->id = index;
     info->flags = CLAP_PARAM_IS_AUTOMATABLE;
     snprintf(info->name, CLAP_NAME_SIZE, "%s", self->params[index].name.c_str());
@@ -890,7 +1183,16 @@ bool CLAP_ABI paramsGetInfo(const clap_plugin* plugin, uint32_t index, clap_para
 bool CLAP_ABI paramsGetValue(const clap_plugin* plugin, clap_id id, double* outValue)
 {
     Plugin* self = Plugin::self(plugin);
-    if (!self->bridge || id >= self->params.size())
+    if (!self->bridge)
+        return false;
+    if (self->clapMode) {
+        double v;
+        if (!self->bridge->clapParamGet(id, v))
+            return false;
+        *outValue = v;
+        return true;
+    }
+    if (id >= self->params.size())
         return false;
     *outValue = self->bridge->getParam((int32_t)id);
     return true;
@@ -900,7 +1202,18 @@ bool CLAP_ABI paramsValueToText(const clap_plugin* plugin, clap_id id, double va
                                 char* outBuffer, uint32_t outCapacity)
 {
     Plugin* self = Plugin::self(plugin);
-    if (!self->bridge || id >= self->params.size())
+    if (!self->bridge)
+        return false;
+    if (self->clapMode) {
+        /* Direct pass-through: CLAP value_to_text does not mutate the
+         * plug-in, so no atomic probe is needed. */
+        std::string text = self->bridge->clapParamValueToText(id, value);
+        if (text.empty())
+            return false;
+        snprintf(outBuffer, outCapacity, "%s", text.c_str());
+        return true;
+    }
+    if (id >= self->params.size())
         return false;
     /* Atomic probe: the bridge sets the value, reads the display text and
      * the read-back value, and restores the old value inside one command,
@@ -934,7 +1247,16 @@ bool CLAP_ABI paramsTextToValue(const clap_plugin* plugin, clap_id id,
                                 const char* text, double* outValue)
 {
     Plugin* self = Plugin::self(plugin);
-    if (!self->bridge || id >= self->params.size() || !text)
+    if (!self->bridge || !text)
+        return false;
+    if (self->clapMode) {
+        double v;
+        if (!self->bridge->clapParamTextToValue(id, text, v))
+            return false;
+        *outValue = v;
+        return true;
+    }
+    if (id >= self->params.size())
         return false;
 
     /* 1. Plug-in-native parse (effString2Parameter), accepted when it
@@ -1014,12 +1336,17 @@ void CLAP_ABI paramsFlush(const clap_plugin* plugin, const clap_input_events* in
     uint32_t n = in->size(in);
     for (uint32_t i = 0; i < n; i++) {
         const clap_event_header* h = in->get(in, i);
-        if (h && h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE) {
+        if (h && h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE &&
+            h->size >= sizeof(clap_event_param_value)) {
             const clap_event_param_value* pv = reinterpret_cast<const clap_event_param_value*>(h);
-            if (pv->param_id < self->params.size())
+            if (self->clapMode)
+                self->bridge->clapParamSet(pv->param_id, pv->value);
+            else if (pv->param_id < self->params.size())
                 self->bridge->setParam((int32_t)pv->param_id, (float)pv->value);
         }
     }
+    if (self->clapMode)
+        drainAudioThreadRequests(self);
 }
 
 const clap_plugin_params paramsExt = {
@@ -1045,11 +1372,10 @@ bool CLAP_ABI stateSave(const clap_plugin* plugin, const clap_ostream* stream)
     std::vector<uint8_t> state;
     int gs = self->bridge->getState(state);
     if (gs != 0) {
-        /* No VST2 chunk (gs == 1): persist parameters + current program
-         * instead. Bridge failure or an oversized chunk (gs < 0) must
-         * fail the save -- a parameter-only fallback would silently drop
-         * chunk-only data such as sample assignments. */
-        if (gs < 0 || !self->bridge->isOpen())
+        /* CLAP guests always return a blob (the guest synthesizes a
+         * parameter dump when the plug-in has no clap.state), so a
+         * failure here is a real failure, not a fallback case. */
+        if (self->clapMode || gs < 0 || !self->bridge->isOpen())
             return false;
         uint32_t version = 1, count = (uint32_t)self->params.size();
         int32_t program = self->bridge->currentProgram();
@@ -1098,7 +1424,7 @@ bool CLAP_ABI stateLoad(const clap_plugin* plugin, const clap_istream* stream)
         if (state.size() > BRIDGE_MAX_DATA)
             return false;
     }
-    if (state.size() >= STATE_FALLBACK_HEADER &&
+    if (!self->clapMode && state.size() >= STATE_FALLBACK_HEADER &&
         memcmp(state.data(), STATE_FALLBACK_MAGIC, 8) == 0) {
         uint32_t version, count;
         int32_t program;
@@ -1138,6 +1464,8 @@ bool CLAP_ABI stateLoad(const clap_plugin* plugin, const clap_istream* stream)
     self->rescanPending = true;
     if (self->host)
         self->host->request_callback(self->host);
+    /* The guest may have requested rescans/restarts while loading. */
+    drainMainThreadRequests(self);
     return true;
 }
 
@@ -1175,16 +1503,32 @@ const clap_plugin_audio_ports audioPortsExt = { audioPortsCount, audioPortsGet }
 
 /* ---- clap.note-ports ---- */
 
-uint32_t CLAP_ABI notePortsCount(const clap_plugin*, bool isInput)
+uint32_t CLAP_ABI notePortsCount(const clap_plugin* plugin, bool isInput)
 {
+    Plugin* self = Plugin::self(plugin);
+    if (self->clapMode)
+        /* Note outputs are not bridged (no guest -> host event channel). */
+        return isInput ? (uint32_t)self->notePorts.size() : 0;
     /* One note input (instruments and sidechaining effects); VST2 MIDI
      * out is not bridged, so no note output. */
     return isInput ? 1 : 0;
 }
 
-bool CLAP_ABI notePortsGet(const clap_plugin*, uint32_t index, bool isInput,
+bool CLAP_ABI notePortsGet(const clap_plugin* plugin, uint32_t index, bool isInput,
                            clap_note_port_info* info)
 {
+    Plugin* self = Plugin::self(plugin);
+    if (self->clapMode) {
+        if (!isInput || index >= self->notePorts.size())
+            return false;
+        const cab::NotePortInfo& np = self->notePorts[index];
+        memset(info, 0, sizeof(*info));
+        info->id = np.id;
+        info->supported_dialects = np.supportedDialects;
+        info->preferred_dialect = np.preferredDialect;
+        snprintf(info->name, CLAP_NAME_SIZE, "%s", np.name.c_str());
+        return true;
+    }
     if (!isInput || index != 0) return false;
     memset(info, 0, sizeof(*info));
     info->id = 0;
@@ -1240,6 +1584,7 @@ bool CLAP_ABI presetLoadFromLocation(const clap_plugin* plugin, uint32_t locatio
     self->rescanPending = true;
     if (self->host)
         self->host->request_callback(self->host);
+    drainMainThreadRequests(self);
     return true;
 }
 
@@ -1267,6 +1612,8 @@ struct PresetProvider {
                 return false;
             }
             if (bridge->open(guestPath, info)) {
+                if (info.numPrograms < 0 || info.numPrograms > MAX_GUEST_COUNT)
+                    info.numPrograms = 0; /* guest-reported; clamp */
                 opened = true;
                 return true;
             }
@@ -1285,6 +1632,13 @@ struct PresetProvider {
 bool CLAP_ABI providerInit(const clap_preset_discovery_provider* provider)
 {
     PresetProvider* self = (PresetProvider*)provider->provider_data;
+    /* CLAP guests have no programs (presets travel as DAW state):
+     * declaring a preset location would show an empty, broken entry in
+     * the DAW. The sidecar clap_id identifies a CLAP payload without
+     * booting the guest (which providerGetMetadata would otherwise do
+     * anyway on the first crawl). */
+    if (!g_settings.clapId.empty())
+        return true;
     clap_preset_discovery_location loc {};
     loc.flags = CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT;
     loc.name = g_presetLocationName.c_str();
@@ -1371,21 +1725,28 @@ const clap_preset_discovery_factory discoveryFactory = {
 
 const void* CLAP_ABI pluginGetExtension(const clap_plugin* plugin, const char* id)
 {
-    (void)plugin;
+    Plugin* self = Plugin::self(plugin);
     if (!strcmp(id, CLAP_EXT_PARAMS)) return &paramsExt;
     if (!strcmp(id, CLAP_EXT_STATE)) return &stateExt;
     if (!strcmp(id, CLAP_EXT_AUDIO_PORTS)) return &audioPortsExt;
     if (!strcmp(id, CLAP_EXT_NOTE_PORTS)) return &notePortsExt;
     if (!strcmp(id, CLAP_EXT_LATENCY)) return &latencyExt;
     if (!strcmp(id, CLAP_EXT_TAIL)) return &tailExt;
-    if (!strcmp(id, CLAP_EXT_PRESET_LOAD) || !strcmp(id, CLAP_EXT_PRESET_LOAD_COMPAT))
+    if (!strcmp(id, CLAP_EXT_PRESET_LOAD) || !strcmp(id, CLAP_EXT_PRESET_LOAD_COMPAT)) {
+        /* No programs (all CLAP guests): advertising preset-load that
+         * can never succeed would mislead the host. */
+        if (self->info.numPrograms <= 0)
+            return nullptr;
         return &presetLoadExt;
+    }
     return nullptr;
 }
 
 void CLAP_ABI pluginOnMainThread(const clap_plugin* plugin)
 {
     Plugin* self = Plugin::self(plugin);
+    /* Deferred guest requests (rescans, restarts, latency changes). */
+    drainMainThreadRequests(self);
     if (!self->rescanPending || !self->host)
         return;
     self->rescanPending = false;
@@ -1460,6 +1821,7 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     applyEnv("CAB_SYSROOT", s.sysroot);
     applyEnv("CAB_BRIDGE", s.bridgeBin);
     applyEnv("CAB_UID", s.uid);
+    applyEnv("CAB_CLAP_ID", s.clapId);
     applyEnv("CAB_ID", s.id);
     applyEnv("CAB_NAME", s.name);
     applyEnv("CAB_RUNTIME", s.runtime);

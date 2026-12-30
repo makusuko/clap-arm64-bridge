@@ -94,6 +94,9 @@ struct BridgeInstance::Impl {
     uint16_t readyPort = 0;
     bool guestDiedFlag = false;
     std::chrono::steady_clock::time_point lastWake{};
+    /* Deferred guest -> host request bits, harvested after every
+     * command reply (see command()). */
+    uint32_t pendingRequests = 0;
 
     Impl(const std::string& q, const std::string& s, const std::string& b,
          const std::string& shm, const std::vector<std::string>& cmd,
@@ -350,7 +353,7 @@ struct BridgeInstance::Impl {
     /* One command round trip; the caller holds the lock and has
      * already written the command's arguments into the shared block.
      * Returns false when the bridge process died. */
-    bool command(uint32_t cmd, int timeoutMs = 5000)
+    bool commandRaw(uint32_t cmd, int timeoutMs = 5000)
     {
         sh->command = cmd;
         uint32_t req = ++nextRequest;
@@ -417,6 +420,18 @@ struct BridgeInstance::Impl {
         return false;
     }
 
+    /* One command round trip plus the harvest of deferred guest -> host
+     * request bits (published by the guest with the reply). */
+    bool command(uint32_t cmd, int timeoutMs = 5000)
+    {
+        if (!commandRaw(cmd, timeoutMs))
+            return false;
+        uint32_t bits = __atomic_exchange_n(&sh->hostRequests, 0, __ATOMIC_ACQ_REL);
+        if (bits)
+            pendingRequests |= bits;
+        return true;
+    }
+
     void closeLocked()
     {
         if (opened) {
@@ -456,6 +471,9 @@ struct BridgeInstance::Impl {
     uint16_t readyPort = 0;
     bool guestDiedFlag = false;
     std::chrono::steady_clock::time_point lastWake{};
+    /* Deferred guest -> host request bits, harvested after every
+     * command reply (see command()). */
+    uint32_t pendingRequests = 0;
 
     /* One command-line argument, quoted per the MSVCRT rules when it
      * contains spaces or quotes: backslashes double before a quote and
@@ -668,7 +686,7 @@ struct BridgeInstance::Impl {
     /* One command round trip; the caller holds the lock and has
      * already written the command's arguments into the shared block.
      * Returns false when the bridge process died. */
-    bool command(uint32_t cmd, int timeoutMs = 5000)
+    bool commandRaw(uint32_t cmd, int timeoutMs = 5000)
     {
         sh->command = cmd;
         uint32_t req = ++nextRequest;
@@ -705,6 +723,18 @@ struct BridgeInstance::Impl {
         }
         opened = false;
         return false;
+    }
+
+    /* One command round trip plus the harvest of deferred guest -> host
+     * request bits (published by the guest with the reply). */
+    bool command(uint32_t cmd, int timeoutMs = 5000)
+    {
+        if (!commandRaw(cmd, timeoutMs))
+            return false;
+        uint32_t bits = __atomic_exchange_n(&sh->hostRequests, 0, __ATOMIC_ACQ_REL);
+        if (bits)
+            pendingRequests |= bits;
+        return true;
     }
 };
 #endif
@@ -793,6 +823,7 @@ bool BridgeInstance::open(const std::string& pluginPath, BridgeInfo& out)
     im.info.uniqueId = im.sh->i3;
     im.info.numPrograms = im.sh->i4;
     im.info.initialDelay = im.sh->i5;
+    im.info.format = im.sh->i6;
     im.info.name = im.sh->text;
     im.opened = true;
     out = im.info;
@@ -818,13 +849,17 @@ bool BridgeInstance::setMains(bool on)
     return im.command(BRIDGE_CMD_MAINS);
 }
 
-void BridgeInstance::process(const float* const* inputs, float* const* outputs, int32_t frames,
-                             const MidiEvent* events, int32_t numEvents,
-                             bool playing, double ppqPos, bool ppqValid, double tempo,
-                             double songSeconds)
+namespace {
+/* Shared body of process()/processClap(): copies the audio and events
+ * into the block, runs the PROCESS command, copies the outputs back.
+ * clapEvents selects the event carrier (BridgeClapEvent slots vs
+ * 4-byte MIDI messages). */
+template <typename Impl>
+void processInto(Impl& im, const float* const* inputs, float* const* outputs, int32_t frames,
+                 const void* events, int32_t numEvents, bool clapEvents,
+                 bool playing, double ppqPos, bool ppqValid, double tempo,
+                 double songSeconds)
 {
-    std::lock_guard<std::mutex> g(impl_->lock);
-    Impl& im = *impl_;
     const int32_t nich = im.info.numInputs < BRIDGE_MAX_CHANNELS ? im.info.numInputs : BRIDGE_MAX_CHANNELS;
     const int32_t noch = im.info.numOutputs < BRIDGE_MAX_CHANNELS ? im.info.numOutputs : BRIDGE_MAX_CHANNELS;
     if (frames <= 0 || frames > BRIDGE_MAX_FRAMES)
@@ -846,9 +881,16 @@ void BridgeInstance::process(const float* const* inputs, float* const* outputs, 
     for (int32_t c = 0; c < noch; c++)
         memset(im.sh->outputs[c], 0, sizeof(float) * (size_t)frames);
     int32_t n = numEvents < BRIDGE_MAX_EVENTS ? numEvents : BRIDGE_MAX_EVENTS;
-    for (int32_t k = 0; k < n; k++) {
-        im.sh->events[k].deltaFrames = events[k].deltaFrames;
-        memcpy(im.sh->events[k].data, events[k].data, 4);
+    if (clapEvents) {
+        const BridgeClapEvent* ev = static_cast<const BridgeClapEvent*>(events);
+        for (int32_t k = 0; k < n; k++)
+            memcpy(static_cast<void*>(&im.sh->clapEvents[k]), ev + k, sizeof(BridgeClapEvent));
+    } else {
+        const MidiEvent* ev = static_cast<const MidiEvent*>(events);
+        for (int32_t k = 0; k < n; k++) {
+            im.sh->events[k].deltaFrames = ev[k].deltaFrames;
+            memcpy(im.sh->events[k].data, ev[k].data, 4);
+        }
     }
     im.sh->frames = (uint32_t)frames;
     im.sh->numEvents = (uint32_t)n;
@@ -872,6 +914,27 @@ void BridgeInstance::process(const float* const* inputs, float* const* outputs, 
     for (int32_t c = 0; c < noch; c++)
         if (outputs && outputs[c])
             memcpy(outputs[c], im.sh->outputs[c], sizeof(float) * (size_t)frames);
+}
+} // namespace
+
+void BridgeInstance::process(const float* const* inputs, float* const* outputs, int32_t frames,
+                             const MidiEvent* events, int32_t numEvents,
+                             bool playing, double ppqPos, bool ppqValid, double tempo,
+                             double songSeconds)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    processInto(*impl_, inputs, outputs, frames, events, numEvents, false,
+                playing, ppqPos, ppqValid, tempo, songSeconds);
+}
+
+void BridgeInstance::processClap(const float* const* inputs, float* const* outputs, int32_t frames,
+                                 const BridgeClapEvent* events, int32_t numEvents,
+                                 bool playing, double ppqPos, bool ppqValid, double tempo,
+                                 double songSeconds)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    processInto(*impl_, inputs, outputs, frames, events, numEvents, true,
+                playing, ppqPos, ppqValid, tempo, songSeconds);
 }
 
 float BridgeInstance::getParam(int32_t index)
@@ -982,6 +1045,172 @@ int32_t BridgeInstance::tailSize()
     if (!im.command(BRIDGE_CMD_TAIL_SIZE))
         return 0;
     return im.sh->result;
+}
+
+/* ---- CLAP guest mode ---- */
+
+int32_t BridgeInstance::clapParamCount()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return -1;
+    if (!im.command(BRIDGE_CMD_CLAP_PARAM_COUNT))
+        return -1;
+    return im.sh->result;
+}
+
+bool BridgeInstance::clapParamInfo(int32_t index, ClapParamInfo& out)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->i0 = index;
+    if (!im.command(BRIDGE_CMD_CLAP_PARAM_INFO) || im.sh->result != 0)
+        return false;
+    out.id = (uint32_t)im.sh->i1;
+    out.flags = (uint32_t)im.sh->i2;
+    out.minValue = im.sh->d0;
+    out.maxValue = im.sh->d1;
+    out.defaultValue = im.sh->d2;
+    out.cookie = im.sh->u0;
+    out.name = im.sh->text;
+    return true;
+}
+
+bool BridgeInstance::clapParamGet(uint32_t id, double& outValue)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->i0 = (int32_t)id;
+    if (!im.command(BRIDGE_CMD_CLAP_PARAM_GET) || im.sh->result != 0)
+        return false;
+    outValue = im.sh->d0;
+    return true;
+}
+
+bool BridgeInstance::clapParamSet(uint32_t id, double value)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->i0 = (int32_t)id;
+    im.sh->d0 = value;
+    return im.command(BRIDGE_CMD_CLAP_PARAM_SET) && im.sh->result == 0;
+}
+
+std::string BridgeInstance::clapParamValueToText(uint32_t id, double value)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return {};
+    im.sh->i0 = (int32_t)id;
+    im.sh->d0 = value;
+    if (!im.command(BRIDGE_CMD_CLAP_PARAM_VALUE_TO_TEXT) || im.sh->result != 0)
+        return {};
+    return im.sh->text;
+}
+
+bool BridgeInstance::clapParamTextToValue(uint32_t id, const std::string& text, double& outValue)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened || text.size() >= BRIDGE_MAX_TEXT) return false;
+    memset(im.sh->text, 0, BRIDGE_MAX_TEXT);
+    memcpy(im.sh->text, text.c_str(), text.size());
+    im.sh->i0 = (int32_t)id;
+    if (!im.command(BRIDGE_CMD_CLAP_PARAM_TEXT_TO_VALUE) || im.sh->result != 0)
+        return false;
+    outValue = im.sh->d0;
+    return true;
+}
+
+bool BridgeInstance::activate(double sampleRate, int32_t minFrames, int32_t maxFrames)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->f0 = (float)sampleRate;
+    im.sh->i0 = minFrames;
+    im.sh->i1 = maxFrames;
+    return im.command(BRIDGE_CMD_ACTIVATE) && im.sh->result == 0;
+}
+
+bool BridgeInstance::deactivate()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    return im.command(BRIDGE_CMD_DEACTIVATE) && im.sh->result == 0;
+}
+
+bool BridgeInstance::startProcess()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    return im.command(BRIDGE_CMD_START_PROCESS) && im.sh->result == 0;
+}
+
+bool BridgeInstance::stopProcess()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    return im.command(BRIDGE_CMD_STOP_PROCESS) && im.sh->result == 0;
+}
+
+bool BridgeInstance::reset()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    return im.command(BRIDGE_CMD_RESET) && im.sh->result == 0;
+}
+
+int32_t BridgeInstance::notePortCount(bool isInput)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return -1;
+    im.sh->i0 = isInput ? 1 : 0;
+    if (!im.command(BRIDGE_CMD_NOTE_PORT_COUNT))
+        return -1;
+    return im.sh->result;
+}
+
+bool BridgeInstance::notePortInfo(int32_t index, bool isInput, NotePortInfo& out)
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return false;
+    im.sh->i0 = index;
+    im.sh->i1 = isInput ? 1 : 0;
+    if (!im.command(BRIDGE_CMD_NOTE_PORT_INFO) || im.sh->result != 0)
+        return false;
+    out.id = (uint32_t)im.sh->i2;
+    out.supportedDialects = (uint32_t)im.sh->i3;
+    out.preferredDialect = (uint32_t)im.sh->i4;
+    out.name = im.sh->text;
+    return true;
+}
+
+std::string BridgeInstance::pluginId()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    Impl& im = *impl_;
+    if (!im.opened) return {};
+    if (!im.command(BRIDGE_CMD_PLUGIN_ID) || im.sh->result != 0)
+        return {};
+    return im.sh->text;
+}
+
+uint32_t BridgeInstance::takeHostRequests()
+{
+    std::lock_guard<std::mutex> g(impl_->lock);
+    uint32_t bits = impl_->pendingRequests;
+    impl_->pendingRequests = 0;
+    return bits;
 }
 
 std::string BridgeInstance::probeParamText(int32_t index, float value, float* actualOut)

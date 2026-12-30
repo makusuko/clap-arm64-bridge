@@ -150,14 +150,18 @@ int main(int argc, char** argv)
             MemOut out;
             clap_ostream ostream { &out, MemOut::write };
             double before = 0.0, changed = 0.0, after = 0.0;
-            params->get_value(plugin, 0, &before);
+            /* The first parameter's real id: VST2 guests use indices,
+             * CLAP guests arbitrary ids. */
+            clap_param_info info0 {};
+            clap_id pid = params->get_info(plugin, 0, &info0) ? info0.id : 0;
+            params->get_value(plugin, pid, &before);
             bool ok = state->save(plugin, &ostream);
-            setParam(plugin, params, 0, before > 0.5 ? 0.25 : 0.75);
-            params->get_value(plugin, 0, &changed);
+            setParam(plugin, params, pid, before > 0.5 ? 0.25 : 0.75);
+            params->get_value(plugin, pid, &changed);
             MemIn in { out.data, 0 };
             clap_istream istream { &in, MemIn::read };
             ok = ok && state->load(plugin, &istream);
-            params->get_value(plugin, 0, &after);
+            params->get_value(plugin, pid, &after);
             bool restored = ok && changed != before && after == before;
             printf("%s state round trip: %g -> %g -> %g (%zu bytes)\n",
                    restored ? "PASS" : "FAIL", before, changed, after, out.data.size());
