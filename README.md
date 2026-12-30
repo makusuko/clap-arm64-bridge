@@ -125,6 +125,7 @@ Working end to end (see `./build.sh test`), validated with the official
 | Arena 100 1.0.0 | 39 passed, 0 failed | real Open MPC plug-in, incl. presets |
 | 6W6 1.3.2 (89 params) | 35 passed, 3 failed | the 3 failures are 6W6's own state chunk: it does not store all params and its chunk bytes/size are non-deterministic between runs (verified by direct bridge debugging) |
 | Daemon Listen 1.0.1 | 34 passed, 5 failed | plug-in has no state chunk at all |
+| Melodee Modules 0.2.0 (CLAP guest) | 36 passed, 2 failed | failures are plug-in-side, reproduced without the bridge: factory sound loaded on create (param defaults), crash at 1234.57 Hz (contained by the bridge); see `tests/fixtures/melodee-modules/README.md` |
 
 > **Note on the prebuilt clap-validator 0.4.1 binary**: it has a self-deadlock
 > in `begin_preset` (the `result` mutex guard is held across `flush_preset()`,
@@ -255,16 +256,20 @@ they were built with, on any host with qemu-user.
   script); on real Windows the front-end launches qemu-system-aarch64.exe
   directly. Uses a dedicated `WINEPREFIX` (default
   `~/.cache/cab-wineprefix`, override with `CAB_WINEPREFIX`).
-- `./build.sh real [plugin-id ...]`: installs real Open MPC aarch64
-  plug-ins **through cab-manager itself** into `build/real-root/` (downloads
-  cached there; default set `poli-shhhhh` + `sinwarp`, override with
-  `CAB_REAL_PLUGINS` or arguments), then runs against each installed
-  front-end: the CLAP host smoke test, parameter enumeration, a state
-  save/load round trip, and a chunk byte-reproducibility check
-  (`state_tool repro`: save+save and save+load+save must be identical).
-  clap-validator also runs when available; its failures on real plug-ins
-  are reported, not fatal: real plug-ins have their own chunk quirks (a
-  validator crash/timeout is fatal).
+- `./build.sh real [plugin-id ...]`: installs real aarch64 plug-ins
+  **through cab-manager itself** into `build/real-root/` (downloads
+  cached there; default Open MPC set `poli-shhhhh` + `sinwarp`, override
+  with `CAB_REAL_PLUGINS` or arguments), plus any local fixture catalogs
+  under `tests/fixtures/*/catalog.json` (currently `melodee-modules`, a
+  real aarch64 CLAP plug-in; a fixture's `payload-extra/` tree is staged
+  beside the installed payload, e.g. its `.mmod` synth modules). Then
+  runs against each installed front-end: the CLAP host smoke test,
+  parameter enumeration, a state save/load round trip, and a chunk
+  byte-reproducibility check (`state_tool repro`: save+save and
+  save+load+save must be identical). clap-validator also runs when
+  available; its failures on real plug-ins are reported, not fatal: real
+  plug-ins have their own chunk quirks (a validator crash/timeout is
+  fatal).
 - `./build.sh validate [extra .clap ...]`: clap-validator over the built
   front-end and installed plug-ins; skips cleanly when not installed.
 - CI (`.github/workflows/ci.yml`) runs build + test + real in a Debian
@@ -568,7 +573,8 @@ tests/test_host.cpp        bridge end-to-end test, vs the native build
 tests/clap_host_test.cpp   a minimal CLAP host driving the .clap
 tests/layout_dump.c        protocol layout dump, diffed across arches
 tests/state_tool.cpp       state chunk export/import tool (project transfer)
-tests/real-plugins.sh      real Open MPC plug-in tests (installs via cab-manager)
+tests/real-plugins.sh      real plug-in tests (Open MPC + fixture catalogs)
+tests/fixtures/            local catalogs + payload extras for real tests
 tests/vm-test.sh           system-VM test (qemu-system + ivshmem + 9p share)
 tests/ram-test.sh          RAM-backed transport test (guest RAM + cab_shm.ko)
 tests/darling-test.sh      RAM-backed test through macOS qemu under Darling

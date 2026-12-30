@@ -20,11 +20,17 @@ architecture.
   `test_gain.clap` from `tests/clap_test_plugin.c`; `test_host_clap` mirrors
   `test_host`'s argv layout: [REF_PLUGIN] [SHM_PATH], ref unused); all must
   print `RESULT: ALL PASS`. `./build.sh real` additionally
-  installs real Open MPC plug-ins via cab-manager into `build/real-root/`
-  (network, cached) and smoke/params/state-tests them;
-  `./build.sh validate` runs clap-validator when available. CI
-  (`.github/workflows/ci.yml`) runs build + test + real in bookworm plus a
-  `windows` job (MinGW build, Wine transport test, zip packaging).
+  installs real plug-ins via cab-manager into `build/real-root/`
+  (network, cached) and smoke/params/state-tests them: the Open MPC
+  catalog defaults plus local fixture catalogs under
+  `tests/fixtures/*/catalog.json` (currently `melodee-modules`, a real
+  aarch64 CLAP plug-in whose release ships no `.mmod` synths; the
+  fixture's `payload-extra/` tree is staged beside the installed payload,
+  and `tests/clap_host_test.cpp` derives the expected descriptor id from
+  the wrapper's sidecar conf). `./build.sh validate` runs clap-validator
+  when available. CI (`.github/workflows/ci.yml`) runs build + test + real
+  in bookworm plus a `windows` job (MinGW build, Wine transport test, zip
+  packaging).
 - System-VM tests: `tools/build-guest-image.sh [OUTDIR]` builds the guest
   image (default `build/guest-image/`; downloads the Debian arm64 kernel
   over HTTPS with a pinned sha256: override both via CAB_KERNEL_DEB_URL /

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# End-to-end test with real Open MPC aarch64 plug-ins. Installs them through
+# End-to-end test with real aarch64 plug-ins. Installs them through
 # cab-manager itself (dogfooding the installer) into a scratch root under
 # build/, then runs the CLAP host smoke test, parameter enumeration and a
 # state save/load round trip against each installed front-end, plus
@@ -8,8 +8,17 @@
 # so repeat runs are cheap; CI reuses this same script. Needs network on
 # the first run.
 #
+# Two sources: the Open MPC catalog (VST2 payloads) and local fixture
+# catalogs under tests/fixtures/*/catalog.json (CLAP payloads the Open MPC
+# catalog does not carry, e.g. melodee-modules). A fixture directory may
+# also hold payload-extra/, staged beside the installed payload (the
+# melodee-modules plug-in scans a Modules folder there for .mmod synths;
+# its release zip ships none).
+#
 # Usage: tests/real-plugins.sh [plugin-id ...]
 # Env:   CAB_REAL_PLUGINS  space-separated ids (default: "poli-shhhhh sinwarp")
+# Arguments select Open MPC catalog plug-ins; fixture catalogs under
+# tests/fixtures/ always install and run (they are the point of the run).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,14 +42,46 @@ echo "== runtime into scratch root =="
 "$MANAGER" --root "$ROOT" runtime --from "$PWD/build"
 
 for pid in "${PLUGINS[@]}"; do
+    # Fixture ids install from their local catalog below, not the default one.
+    [ -f "tests/fixtures/$pid/catalog.json" ] && continue
     echo "== install $pid =="
     "$MANAGER" --root "$ROOT" install "$pid"
+done
+
+# Local fixture catalogs (CLAP payloads): install, then stage payload-extra
+# beside the payload each sidecar names. Convention: one plug-in per
+# fixture directory, its catalog id equal to the directory name.
+for dir in tests/fixtures/*/; do
+    [ -f "$dir/catalog.json" ] || continue
+    fx=$(basename "$dir")
+    ids=$(python3 - "$dir/catalog.json" <<'EOF'
+import json, sys
+try:
+    cat = json.load(open(sys.argv[1]))
+    print(" ".join(p["id"] for p in cat["plugins"]))
+except Exception as e:
+    sys.exit(f"bad fixture catalog {sys.argv[1]}: {e}")
+EOF
+) || exit 1
+    [ "$ids" = "$fx" ] || { echo "FAIL: fixture dir $fx but catalog ids: $ids" >&2; exit 1; }
+    echo "== install $fx (local catalog: $dir) =="
+    "$MANAGER" --root "$ROOT" --catalog "file://$PWD/$dir/catalog.json" install "$fx"
+done
+for conf in "$ROOT"/.clap/*.clap.conf; do
+    [ -e "$conf" ] || continue
+    pid=$(sed -n 's/^id = //p' "$conf" | head -1 | tr -d '\r')
+    extra="tests/fixtures/$pid/payload-extra"
+    [ -d "$extra" ] || continue
+    payload=$(sed -n 's/^plugin = //p' "$conf" | head -1 | tr -d '\r')
+    [ -n "$payload" ] || { echo "FAIL: $conf names no payload" >&2; exit 1; }
+    echo "== stage payload extras for $pid =="
+    (cd "$extra" && tar cf - .) | (cd "$(dirname "$payload")" && tar xf -)
 done
 
 # Sidecar confs must rule: no CAB_* overrides leaking from the environment.
 run_clean() {
     env -u CAB_PLUGIN -u CAB_QEMU -u CAB_SYSROOT -u CAB_BRIDGE \
-        -u CAB_UID -u CAB_ID -u CAB_NAME -u CAB_RUNTIME_SRC "$@"
+        -u CAB_UID -u CAB_ID -u CAB_NAME -u CAB_RUNTIME -u CAB_CLAP_ID "$@"
 }
 
 echo "== host smoke test + params + state round trip =="

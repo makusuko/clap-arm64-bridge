@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <fstream>
+#include <string>
 #include <vector>
 
 static int failures = 0;
@@ -52,6 +54,50 @@ static const void* CLAP_ABI hostGetExtension(const clap_host*, const char*)
 static void CLAP_ABI hostRequestRestart(const clap_host*) {}
 static void CLAP_ABI hostRequestProcess(const clap_host*) {}
 static void CLAP_ABI hostRequestCallback(const clap_host*) {}
+
+/* The descriptor id a wrapper must present: the sidecar conf next to it
+ * declares the identity (clap_id verbatim for CLAP guests, else the
+ * uid-derived scheme). The parsing mirrors the front-end's loadSidecar
+ * (trim, '#' comments; the front-end lets CAB_* env override the conf,
+ * which the real-plug-in test clears). Without a conf the in-tree
+ * fixture's dev prefix applies. Returns false when no conf exists. */
+static std::string trimConf(const std::string& s)
+{
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos)
+        return "";
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+static bool expectedId(const char* clapPath, std::string& out)
+{
+    std::ifstream f(std::string(clapPath) + ".conf");
+    if (!f)
+        return false;
+    std::string clapId, uid, id, line;
+    while (std::getline(f, line)) {
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos)
+            line.resize(hash);
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = trimConf(line.substr(0, eq));
+        const std::string val = trimConf(line.substr(eq + 1));
+        if (key == "clap_id") clapId = val;
+        else if (key == "uid") uid = val;
+        else if (key == "id") id = val;
+    }
+    if (!clapId.empty())
+        out = clapId;
+    else {
+        const std::string& suffix = !uid.empty() ? uid : id;
+        out = suffix.empty() ? "dev.clap-arm64-bridge"
+                             : "dev.clap-arm64-bridge." + suffix;
+    }
+    return true;
+}
 
 struct OutStream {
     std::vector<uint8_t> bytes;
@@ -90,7 +136,11 @@ int main(int argc, char** argv)
     if (!factory) return 1;
     check(factory->get_plugin_count(factory) == 1, "factory lists one plug-in");
     const clap_plugin_descriptor* desc = factory->get_plugin_descriptor(factory, 0);
-    check(desc && strncmp(desc->id, "dev.clap-arm64-bridge", 21) == 0, "plug-in descriptor id");
+    std::string wantId;
+    if (expectedId(argv[1], wantId))
+        check(desc && wantId == desc->id, "plug-in descriptor id (sidecar)");
+    else
+        check(desc && strncmp(desc->id, "dev.clap-arm64-bridge", 21) == 0, "plug-in descriptor id");
     if (desc)
         printf("     id=%s name=%s\n", desc->id, desc->name);
 

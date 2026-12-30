@@ -1,0 +1,22 @@
+{
+  "plugins": [
+    {
+      "id": "melodee-modules",
+      "name": "Melodee Modules",
+      "kind": "instrument",
+      "versions": [
+        {
+          "version": "0.2.0",
+          "clap_id": "studio.ellic.melodee-modules",
+          "assets": {
+            "clap": {
+              "url": "https://github.com/keremimo/melodee-modules/releases/download/v0.2.0/Melodee.Modules.zip",
+              "sha256": "9879fde7540a23cd47b81830f9591a5bbc3cdf7211603db6761dbb37f1a44a48",
+              "size": 101852
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
