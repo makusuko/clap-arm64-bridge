@@ -329,6 +329,11 @@ def validate_catalog(catalog):
         check_component(p.get("id", ""), "plug-in id")
         for v in p.get("versions", []):
             check_component(v.get("version", ""), "version string")
+            clap_id = v.get("clap_id")
+            if clap_id is not None and (not isinstance(clap_id, str) or not clap_id
+                                         or len(clap_id) > 255
+                                         or any(ord(c) < 32 for c in clap_id)):
+                fail(f"unsafe clap_id in catalog: {clap_id!r}")
             for dep in v.get("depends", []):
                 d = dep if isinstance(dep, str) else dep.get("id", "")
                 if d:
@@ -389,6 +394,13 @@ def aarch64_asset(version):
     return version.get("assets", {}).get("aarch64")
 
 
+def clap_asset(version):
+    """The aarch64 CLAP payload asset (a .clap inside a zip), alternative
+    to the VST2 .so asset. When a version ships both, the VST2 one is
+    installed (existing behavior); CLAP-only versions install as CLAP."""
+    return version.get("assets", {}).get("clap")
+
+
 def pick_version(plugin, want=None, beta=False):
     versions = [v for v in plugin.get("versions", []) if not v.get("yanked")]
     if want:
@@ -396,7 +408,7 @@ def pick_version(plugin, want=None, beta=False):
     else:
         channel = "beta" if beta else "stable"
         versions = [v for v in versions if v.get("channel", "stable") == channel]
-    versions = [v for v in versions if aarch64_asset(v)]
+    versions = [v for v in versions if aarch64_asset(v) or clap_asset(v)]
     if not versions:
         return None
     return max(versions, key=lambda v: version_key(v.get("version", "0")))
@@ -495,6 +507,68 @@ def find_so(extract_dir, manifest):
         if is_aarch64_elf(cand):
             return cand
     fail("no aarch64 .so found in the package")
+
+
+def find_clap(extract_dir, manifest):
+    """Locate the aarch64 .clap inside the extracted release zip: the
+    manifest's clap field first, then any aarch64 ELF *.clap."""
+    named = manifest.get("clap", "")
+    cands = sorted(extract_dir.rglob(named)) if named else []
+    cands += sorted(extract_dir.rglob("*.clap"))
+    for cand in cands:
+        if cand.is_file() and is_aarch64_elf(cand):
+            return cand
+    fail("no aarch64 .clap found in the package")
+
+
+def payload_format(path):
+    """Detect a payload's format from its ELF dynamic symbol table:
+    'clap' when clap_entry is exported, 'vst2' when VSTPluginMain is,
+    None when neither is found or the file cannot be parsed. Pure
+    stdlib ELF64-LSB parsing (aarch64 payloads are always 64-bit LE);
+    works on every host without running the binary, so a catalog that
+    labels a payload with the wrong asset key is caught at install
+    time instead of producing a front-end with the wrong identity."""
+    try:
+        data = path.read_bytes()
+        if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+            return None
+        u16 = lambda o: int.from_bytes(data[o:o + 2], "little")
+        u32 = lambda o: int.from_bytes(data[o:o + 4], "little")
+        u64 = lambda o: int.from_bytes(data[o:o + 8], "little")
+        shoff, shentsize, shnum = u64(0x28), u16(0x3A), u16(0x3C)
+        if not shoff or not shentsize or shoff + shentsize * shnum > len(data):
+            return None
+        names = set()
+        for i in range(shnum):
+            sh = shoff + i * shentsize
+            if sh + 64 > len(data):
+                return None
+            sh_type, sh_offset, sh_size = u32(sh + 4), u64(sh + 24), u64(sh + 32)
+            sh_link, sh_entsize = u32(sh + 40), u64(sh + 56)
+            if sh_type != 11 or not sh_entsize:  # SHT_DYNSYM
+                continue
+            str_sh = shoff + sh_link * shentsize
+            if str_sh + 64 > len(data):
+                return None
+            str_off, str_size = u64(str_sh + 24), u64(str_sh + 32)
+            if sh_offset + sh_size > len(data) or str_off + str_size > len(data):
+                return None
+            for off in range(sh_offset, sh_offset + sh_size, sh_entsize):
+                if off + 24 > len(data):
+                    break
+                name_off = u32(off)
+                if name_off >= str_size:
+                    continue
+                end = data.index(b"\0", str_off + name_off, str_off + str_size)
+                names.add(data[str_off + name_off:end])
+        if b"clap_entry" in names:
+            return "clap"
+        if b"VSTPluginMain" in names:
+            return "vst2"
+        return None
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 # ---------------------------------------------------------------- runtime
@@ -723,11 +797,12 @@ def select_version(selected, pid, ver_str, requested_by):
     return True
 
 
-def stage_frontend(paths, reg, plugin, version, so_dest, uid):
+def stage_frontend(paths, reg, plugin, version, so_dest, uid, clap_id=""):
     """Stage the CLAP front-end copy and its sidecar config as .new files
     next to their destinations, without touching the installed files; the
     caller commits them together with the payload folder. The CLAP id
-    carries the plug-in's real VST2 uid so the host plug-in keeps the MPC
+    carries the plug-in's real VST2 uid (VST2 payloads) or its own CLAP
+    id verbatim (CLAP payloads), so the host plug-in keeps the MPC
     plug-in's identity. Returns (clap_dest, conf, ops)."""
     ensure_runtime(paths)
     paths.clap_dir.mkdir(parents=True, exist_ok=True)
@@ -773,6 +848,8 @@ def stage_frontend(paths, reg, plugin, version, so_dest, uid):
             ]
         if uid:
             lines.append(f"uid = {uid}")
+        if clap_id:
+            lines.append(f"clap_id = {clap_id}")
         lines.append(f"id = {plugin['id']}")
         lines.append(f"name = {plugin.get('name', plugin['id'])}")
         conf_stage.write_text("\n".join(lines) + "\n")
@@ -835,8 +912,31 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
         return
 
     asset = aarch64_asset(version)
-    info(f"installing {plugin.get('name', pid)} {ver_str} (aarch64, {asset.get('size', 0) // 1024} KiB)")
-    zip_path = paths.cache_dir / "zips" / f"{pid}-{ver_str}-aarch64.zip"
+    clap = clap_asset(version)
+    if existing:
+        # An update must not silently change the payload format: the
+        # front-end id derives from it (uid vs clap_id), so a flip
+        # would make the DAW see a different plug-in and break existing
+        # projects. Stay on the installed format; refuse when the new
+        # version offers only the other one.
+        want = existing.get("format") or ("clap" if existing.get("clap_id") else "vst2")
+        if want == "clap":
+            if not clap:
+                fail(f"{pid}: the update has no CLAP payload; switching formats "
+                     "would change the plug-in's CLAP id and break existing projects")
+            asset = None
+        else:
+            if not asset:
+                fail(f"{pid}: the update has no VST2 payload; switching formats "
+                     "would change the plug-in's CLAP id and break existing projects")
+            clap = None
+    else:
+        clap = None if asset else clap  # fresh installs prefer VST2
+    payload_kind = "clap" if clap else "aarch64"
+    asset = clap or asset
+    info(f"installing {plugin.get('name', pid)} {ver_str} "
+         f"({payload_kind}, {asset.get('size', 0) // 1024} KiB)")
+    zip_path = paths.cache_dir / "zips" / f"{pid}-{ver_str}-{payload_kind}.zip"
     if args.force or not verify_cached(zip_path, asset.get("sha256")):
         download(asset["url"], zip_path, asset.get("sha256"))
     dest_dir = paths.plugins_dir / pid
@@ -845,15 +945,37 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
     with tempfile.TemporaryDirectory() as td:
         extract_zip(zip_path, Path(td))
         manifest = read_manifest(Path(td))
-        so = find_so(Path(td), manifest)
-        # The sidecar uid must be the plug-in's real VST2 uniqueId (hex):
-        # the release manifest first, the catalog manifest as fallback.
-        uid = str(manifest.get("uid") or version.get("manifest", {}).get("uid") or "")
-        if not re.fullmatch(r"[0-9a-fA-F]{1,8}", uid):
-            fail(f"{pid}: no valid VST2 uid in the release manifest; "
-                 "host/MPC plug-in identity would not match")
-        # Keep the whole plug-in folder: engines find their data next to the .so.
-        so_dest = dest_dir / so.parent.name / so.name
+        uid = ""
+        clap_id = ""
+        if clap:
+            payload = find_clap(Path(td), manifest)
+            # The sidecar clap_id must be the plug-in's own CLAP id: the
+            # release manifest first, the catalog version as fallback.
+            clap_id = str(manifest.get("clap_id") or version.get("clap_id") or "")
+            if (not clap_id or len(clap_id) > 255
+                    or any(ord(c) < 32 for c in clap_id)):
+                fail(f"{pid}: no valid clap_id in the release manifest; "
+                     "host/MPC plug-in identity would not match")
+        else:
+            payload = find_so(Path(td), manifest)
+            # The sidecar uid must be the plug-in's real VST2 uniqueId (hex):
+            # the release manifest first, the catalog manifest as fallback.
+            uid = str(manifest.get("uid") or version.get("manifest", {}).get("uid") or "")
+            if not re.fullmatch(r"[0-9a-fA-F]{1,8}", uid):
+                fail(f"{pid}: no valid VST2 uid in the release manifest; "
+                     "host/MPC plug-in identity would not match")
+        # Verify the payload really is the format the catalog asset
+        # claims (the sidecar identity derives from it).
+        fmt = payload_format(payload)
+        want_fmt = "clap" if clap else "vst2"
+        if fmt and fmt != want_fmt:
+            fail(f"{pid}: payload format mismatch: the catalog asset says "
+                 f"{want_fmt} but {payload.name} exports {fmt} entry symbols")
+        if not fmt:
+            info(f"{pid}: warning: could not verify the payload format of {payload.name}")
+        # Keep the whole plug-in folder: engines find their data next to
+        # the payload file.
+        payload_dest = dest_dir / payload.parent.name / payload.name
         for d in (staging, backup):
             if lexists(d):
                 remove_path(d)
@@ -864,8 +986,9 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
         ops = [(staging, dest_dir, backup)]
         committed = []
         try:
-            shutil.copytree(so.parent, staging / so.parent.name)
-            clap_dest, conf, fe_ops = stage_frontend(paths, reg, plugin, version, so_dest, uid)
+            shutil.copytree(payload.parent, staging / payload.parent.name)
+            clap_dest, conf, fe_ops = stage_frontend(paths, reg, plugin, version,
+                                                     payload_dest, uid, clap_id)
             ops.extend(fe_ops)
             for staged, dest, bk in ops:
                 committed.append(swap_staged(staged, dest, bk))
@@ -873,11 +996,13 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
                 "name": plugin.get("name", pid),
                 "version": ver_str,
                 "uid": uid,
+                "clap_id": clap_id,
+                "format": "clap" if clap else "vst2",
                 "source": getattr(args, "catalog", CATALOG_URL),
                 "clap": str(clap_dest),
                 "conf": str(conf),
                 "plugin_dir": str(dest_dir),
-                "so": str(so_dest),
+                "so": str(payload_dest),
                 "installed": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
             paths.save_registry(reg)
@@ -890,7 +1015,8 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
                 if lexists(staged):
                     remove_path(staged)
     drop_backups(committed)
-    info(f"installed {clap_dest} (id dev.clap-arm64-bridge.{uid or pid})")
+    identity = clap_id or f"dev.clap-arm64-bridge.{uid or pid}"
+    info(f"installed {clap_dest} (id {identity})")
     info("rescan your DAW's plug-in list to pick it up")
 
 
@@ -959,8 +1085,10 @@ def cmd_remove(paths, args):
 # ---------------------------------------------------------------- browsing
 
 def plugin_has_arch(plugin, arch):
-    """True when any non-yanked version ships an asset for arch."""
-    return any(not v.get("yanked") and arch in (v.get("assets") or {})
+    """True when any non-yanked version ships an asset for arch. A CLAP
+    payload asset counts as aarch64 too."""
+    return any(not v.get("yanked") and (arch in (v.get("assets") or {})
+               or (arch == "aarch64" and "clap" in (v.get("assets") or {})))
                for v in plugin.get("versions", []))
 
 
@@ -975,6 +1103,7 @@ def arch_label(plugin, latest):
         if not v.get("yanked"):
             archs.update((v.get("assets") or {}).keys())
     archs.discard("aarch64")
+    archs.discard("clap")
     return "no" + (f" ({','.join(sorted(archs))})" if archs else "")
 
 
@@ -1023,12 +1152,14 @@ def cmd_info(paths, catalog, args):
     print(f"    {'VERSION':<10} {'AARCH64':<8} {'MAX_GLIBC':<10} FLAGS")
     for v in sorted(p.get("versions", []), key=lambda v: version_key(v.get("version", "0")), reverse=True):
         a = aarch64_asset(v)
+        c = clap_asset(v)
+        payload = "both" if a and c else "vst2" if a else "clap" if c else "-"
         flags = []
         if v.get("yanked"):
             flags.append("YANKED")
         if v.get("channel") == "beta":
             flags.append("beta")
-        print(f"    {v.get('version'):<10} {'yes' if a else '-':<8} "
+        print(f"    {v.get('version'):<10} {payload:<8} "
               f"{v.get('max_glibc', '?'):<10} {' '.join(flags)}")
 
 
@@ -1057,8 +1188,10 @@ def cmd_list(paths, catalog, args):
     managed = {str(Path(e.get("clap", ""))) for e in reg["plugins"].values()}
     lines = []
     for pid, e in sorted(reg["plugins"].items()):
-        uid = e.get("uid") or "-"
-        line = f"{pid:<28} {e.get('name', '')[:32]:<32} {e.get('version', '?'):<10} {uid:<12}"
+        # Identity key: the VST2 uid, or the plug-in's own CLAP id.
+        ident = e.get("uid") or e.get("clap_id") or "-"
+        fmt = e.get("format") or ("clap" if e.get("clap_id") else "vst2")
+        line = f"{pid:<28} {e.get('name', '')[:32]:<32} {e.get('version', '?'):<10} {fmt:<5} {ident:<24}"
         line += f"{source_label(e, pid, catalog, args.offline)}"
         if catalog and not args.offline:
             try:
@@ -1074,7 +1207,7 @@ def cmd_list(paths, catalog, args):
         for clap in sorted(paths.clap_dir.glob("*.clap")):
             if str(clap) in managed:
                 continue
-            name, uid = clap.stem, "-"
+            name, uid, fmt = clap.stem, "-", "-"
             conf = Path(str(clap) + ".conf")
             if conf.exists():
                 for line in conf.read_text().splitlines():
@@ -1082,12 +1215,15 @@ def cmd_list(paths, catalog, args):
                         name = line[len("name = "):].strip()
                     elif line.startswith("uid = "):
                         uid = line[len("uid = "):].strip()
-            lines.append(f"{clap.name:<28} {name[:32]:<32} {'-':<10} {uid:<12}"
+                    elif line.startswith("clap_id = "):
+                        uid = line[len("clap_id = "):].strip()
+                        fmt = "clap"
+            lines.append(f"{clap.name:<28} {name[:32]:<32} {'-':<10} {fmt:<5} {uid:<24}"
                          f"manual (not managed by cab-manager)")
     if not lines:
         info("nothing installed (try: cab-manager available)")
         return
-    print(f"{'ID':<28} {'NAME':<32} {'VERSION':<10} {'UID':<12} SOURCE")
+    print(f"{'ID':<28} {'NAME':<32} {'VERSION':<10} {'FMT':<5} {'UID/CLAP-ID':<24} SOURCE")
     for line in lines:
         print(line)
 
