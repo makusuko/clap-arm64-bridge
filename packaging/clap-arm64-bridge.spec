@@ -1,7 +1,7 @@
 Name:           clap-arm64-bridge
-Version:        0.5.0
+Version:        0.6.0
 Release:        1%{?dist}
-Summary:        Run aarch64 VST2 plug-ins on x86_64 Linux hosts (qemu-user bridge)
+Summary:        Run aarch64 VST2 and CLAP plug-ins on x86_64 Linux hosts (qemu-user bridge)
 License:        LGPLv3+
 BuildArch:      x86_64
 Requires:       python3
@@ -46,6 +46,9 @@ cp -a /src/dist/stage-rpm/. %{buildroot}/
 /usr/share/doc/clap-arm64-bridge/
 
 %changelog
+* Wed Dec 30 2026 makusuko <30700548+makusuko@users.noreply.github.com> - 0.6.0-1
+- 0.6.0: bridge aarch64 Linux CLAP plug-ins as well as VST2 (protocol v2,
+  CLAP guest host, lossless CLAP event carrier, cab-manager CLAP payloads)
 * Tue Dec 22 2026 makusuko <30700548+makusuko@users.noreply.github.com> - 0.5.0-1
 - 0.5.0: auto-provisioned runtime on first install, plug-in source tracking
   in cab-manager list, available command, atomic text-conversion probes,

@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: LGPL-3.0-or-later
-.TH CAB-MANAGER 1 "2026-12-22" "clap-arm64-bridge 0.5.0" "User Commands"
+.TH CAB-MANAGER 1 "2026-12-30" "clap-arm64-bridge 0.6.0" "User Commands"
 .SH NAME
 cab-manager \- browse the Open MPC catalog and install aarch64 plug-ins into ~/.clap
 .SH SYNOPSIS
@@ -7,14 +7,16 @@ cab-manager \- browse the Open MPC catalog and install aarch64 plug-ins into ~/.
 [--root DIR] [--catalog URL] [--refresh] COMMAND [ARGS]
 .SH DESCRIPTION
 .B cab-manager
-installs aarch64 (ARM64) Linux VST2 plug-ins from the Open MPC catalog
-(https://open-mpc.github.io) into
+installs aarch64 (ARM64) Linux plug-ins (VST2 .so or CLAP .clap payloads)
+from the Open MPC catalog (https://open-mpc.github.io) or a local
+file:// catalog into
 .I ~/.clap
 as clap-arm64-bridge front-ends. Each installed plug-in gets its own
 .I <name>.clap
 plus a
 .I <name>.clap.conf
-sidecar; the CLAP plug-in id carries the plug-in's real VST2 uid so host
+sidecar; the CLAP plug-in id carries the plug-in's real VST2 uid (VST2
+payloads) or its own CLAP id (CLAP payloads, catalog key clap_id) so host
 and MPC identities match and projects transfer. The plug-in audio runs in
 a qemu-user process (see clap-arm64-bridge(7)).
 .PP
@@ -30,7 +32,7 @@ front-ends whose protocol may have changed.
 .B available [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N]
 List all plug-ins available in the catalog (N = 0 lists all).
 ARCH filters to plug-ins with a build for that architecture (e.g. aarch64
-— what the bridge can run on an x86_64 host).
+: what the bridge can run on an x86_64 host).
 .TP
 .B search [QUERY] [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N]
 Search the catalog (N = 0 lists all; ARCH filters as above).
@@ -51,7 +53,7 @@ Update installed plug-ins to the newest stable aarch64 build.
 .TP
 .B list [--offline]
 List installed plug-ins with their source (openmpc catalog, local file, or
-manual — front-ends in ~/.clap that cab-manager did not install) and
+manual: front-ends in ~/.clap that cab-manager did not install) and
 available updates.
 .TP
 .B remove PLUGIN...

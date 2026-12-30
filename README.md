@@ -1,21 +1,21 @@
 # clap-arm64-bridge
 
-Run **aarch64 (ARM64) Linux VST2 plug-ins — such as the Open MPC plug-ins
-built for Akai MPC OS standalones — on an x86_64 Linux or Windows host**,
-inside any CLAP-capable DAW (Bitwig, Reaper, Ardour, …) or CLAP host, the way
-[yabridge](https://github.com/robbert-vdh/yabridge) runs Windows VSTs under
-Wine: a native plug-in on the host side, the real plug-in in a separate
-process, audio and control over shared memory.
+Run **aarch64 (ARM64) Linux VST2 and CLAP plug-ins (such as the Open MPC
+plug-ins built for Akai MPC OS standalones) on an x86_64 Linux, Windows or
+macOS host**, inside any CLAP-capable DAW (Bitwig, Reaper, Ardour, …) or
+CLAP host, the way [yabridge](https://github.com/robbert-vdh/yabridge) runs
+Windows VSTs under Wine: a native plug-in on the host side, the real plug-in
+in a separate process, audio and control over shared memory.
 
 ## Status
 
-- **Linux (qemu-user transport): tested on real systems** — developed on
+- **Linux (qemu-user transport): tested on real systems**: developed on
   x86_64 Linux, installed and used in a real DAW (Bitwig); CI runs the
   full suite on Debian bookworm.
 - **Windows and macOS ports: proof of concept.** The host-side code is
   proven under [Wine](https://www.winehq.org/) (Win32 transport test,
   `./build.sh wintest`) and [Darling](https://www.darlinghq.org/) (full
-  macOS stack: installer, installed bundle, VM launch, plug-in —
+  macOS stack: installer, installed bundle, VM launch, plug-in,
   `tests/darling-frontend-test.sh`), but **neither port has been tested on
   a real Windows or macOS system**. The Windows transport additionally
   needs a patched qemu build (see Known limitations).
@@ -53,7 +53,7 @@ device memory on arm64, so the
 guest bounces bulk data through normal-memory buffers. The protocol struct is
 identical; only the transport differs. On Windows the front-end is a MinGW
 DLL: it creates the backing file in the temp dir, pre-sizes it to the ivshmem
-region, and launches `qemu-system-aarch64.exe` itself with `CreateProcess` —
+region, and launches `qemu-system-aarch64.exe` itself with `CreateProcess`,
 no server, no manual steps. `tests/vm-test.sh` proves the transport on Linux,
 `tests/win-test.sh` proves the Win32 host side (file mapping + CreateProcess +
 spin) end to end under Wine.
@@ -86,7 +86,7 @@ Working end to end (see `./build.sh test`), validated with the official
   Windows (MinGW)** at build time (`tests/layout_dump.c`, diffed by
   `build.sh`; the MinGW dump runs under Wine).
 - **Windows host side**: the front-end cross-builds with MinGW
-  (`./build.sh windows`) and runs the system-VM transport natively —
+  (`./build.sh windows`) and runs the system-VM transport natively,
   `CreateFileMapping` for the shared block, `CreateProcess` for
   qemu-system-aarch64, spin-wait on the reply word. Proven end to end under
   Wine (`./build.sh wintest`): open, params, audio and state all pass.
@@ -103,7 +103,7 @@ Working end to end (see `./build.sh test`), validated with the official
   bundle (`Contents/MacOS` binary + `Contents/Info.plist`). With a
   runtime dir configured it launches qemu-system-aarch64 itself with
   the RAM-backed transport (`-machine virt,accel=hvf:tcg,memory-backend=mem`
-  — HVF on Apple Silicon when the qemu build has it, TCG otherwise).
+ : HVF on Apple Silicon when the qemu build has it, TCG otherwise).
   Proven **full stack under Darling** (`tests/darling-frontend-test.sh`):
   install.command provisions the per-user layout, the installed bundle
   loads from its bundle path, and params/audio/state all pass through
@@ -120,6 +120,7 @@ Working end to end (see `./build.sh test`), validated with the official
 | Plug-in | Result | Notes |
 |---|---|---|
 | test gain (fixture) | 39 passed, 0 failed | 5 skips: unimplemented extensions (audio-ports-config, double processing, …) |
+| CLAP test plug-in (fixture, CLAP guest mode) | 39 passed, 0 failed | same front-end, CLAP pass-through mode |
 | Grit In 0.2.1 | 39 passed, 0 failed | real Open MPC plug-in, incl. presets |
 | Arena 100 1.0.0 | 39 passed, 0 failed | real Open MPC plug-in, incl. presets |
 | 6W6 1.3.2 (89 params) | 35 passed, 3 failed | the 3 failures are 6W6's own state chunk: it does not store all params and its chunk bytes/size are non-deterministic between runs (verified by direct bridge debugging) |
@@ -127,18 +128,59 @@ Working end to end (see `./build.sh test`), validated with the official
 
 > **Note on the prebuilt clap-validator 0.4.1 binary**: it has a self-deadlock
 > in `begin_preset` (the `result` mutex guard is held across `flush_preset()`,
-> which locks it again) — any plug-in declaring **more than one** container
+> which locks it again): any plug-in declaring **more than one** container
 > preset hangs its preset-discovery tests for 45 s. Fixed upstream (the lock is
 > now scoped); build from source to get the fix:
 > `git clone https://github.com/free-audio/clap-validator && cd clap-validator && cargo build --release`
 > (or `podman run --rm -v $PWD/clap-validator:/src -w /src docker.io/library/rust:1-bookworm cargo build --release`, run from the parent directory of the clone).
-> Run validations **sequentially** — concurrent runs starve each other's
+> Run validations **sequentially**: concurrent runs starve each other's
 > emulated plug-ins and cause spurious timeouts.
+
+## CLAP guest plug-ins
+
+Besides VST2, the guest hosts **aarch64 Linux CLAP plug-ins** (`.clap`
+ELF files, e.g. [melodee-modules](https://github.com/keremimo/melodee-modules)
+or plug-ins built with the
+[sample-plugin-sdk](https://github.com/keremimo/sample-plugin-sdk)). The
+guest detects the format by entry symbol (`clap_entry` vs `VSTPluginMain`);
+the front-end learns it from the OPEN reply and switches to the CLAP pass-
+through mode:
+
+- Parameter **ids, ranges, defaults and flags pass through unchanged**
+  (VST2 guests are normalized to 0..1 indices instead); `value_to_text` /
+  `text_to_value` call the guest plug-in directly.
+- **Events cross losslessly**: note ids, per-note channels/keys, double
+  velocities and param cookies survive (VST2 guests get 4-byte MIDI
+  translation with wildcard expansion). Param automation is sample-accurate
+  in both modes' event carrier; note expressions and gestures are not
+  bridged.
+- **State** is the plug-in's own `clap.state` blob; plug-ins without the
+  extension get a guest-synthesized parameter dump, so save/load always
+  works. CLAP guests have no programs: presets travel as DAW state.
+- **Identity**: a CLAP payload keeps its own CLAP id verbatim as the
+  front-end id (sidecar key `clap_id`, written by cab-manager from the
+  catalog/release manifest), so projects transfer with the exact identity.
+- Lifecycle maps 1:1 (`activate`/`start_processing`/`reset`/...), latency
+  and tail extensions pass through, note input ports are mirrored from the
+  guest, and guest host callbacks (params rescan, restart, latency change)
+  are deferred to the host through a request word published with each
+  command reply.
+
+Limits (CLAP guests): the first plug-in of a multi-plug-in bundle; one
+audio port per direction, up to 8 channels; note inputs only (no note
+outputs, no plug-in-to-host events); no thread-pool/timer/posix-fd host
+extensions; no GUI; param module strings dropped.
+
+`bridge_aarch64 --describe PLUGIN` prints a payload's format and identity
+(used by cab-manager and the tests). cab-manager installs CLAP payloads
+from catalogs whose version carries an `assets.clap` zip plus a `clap_id`
+(VST2 `assets.aarch64` keeps priority when a version ships both); the
+`list` output shows the format and the identity key.
 
 ## Build
 
 Requires: a C++ compiler, an aarch64 cross compiler with its libc, and
-`qemu-aarch64` — or just **podman**, which this project uses by default:
+`qemu-aarch64` (or just **podman**, which this project uses by default):
 
 ```sh
 ./build.sh          # auto: podman (Debian bookworm image) when the local
@@ -166,11 +208,11 @@ they were built with, on any host with qemu-user.
 
 ## Testing
 
-- `./build.sh test` — bridge end-to-end (bridged output vs the native x86_64
+- `./build.sh test`: bridge end-to-end (bridged output vs the native x86_64
   build, bit for bit) over **both** transports (memfd+futex and the polling
   transport), the CLAP front-end host test, the protocol layout diff, and a
   state round trip. Everything must print `RESULT: ALL PASS`.
-- `tests/vm-test.sh GUEST_IMAGE_DIR` — the system-VM path: boots an aarch64
+- `tests/vm-test.sh GUEST_IMAGE_DIR`: the system-VM path: boots an aarch64
   guest under qemu-system-aarch64 with an ivshmem shared region and runs the
   same bridge test suite through the polling transport. The test plug-in
   reaches the guest through the same read-only 9p share (`/plugins`) the
@@ -181,22 +223,30 @@ they were built with, on any host with qemu-user.
   bridge, runtime libs, the 9p module chain and `cab_shm.ko`); the
   directory needs `vmlinuz`, `initramfs.cpio.gz` and `size.txt`
   (power-of-two region size).
-- `tests/ram-test.sh GUEST_IMAGE_DIR` — the **RAM-backed transport**: the
+- `tests/ram-test.sh GUEST_IMAGE_DIR`: the **RAM-backed transport**: the
   guest RAM itself is the host-visible backing file, `cab_shm.ko` carves
   the shared block out of it (no ivshmem needed), and the guest hands the
   block address to the host through a rw 9p control share (`cabctl`).
   Same suite, same guest image as vm-test.sh.
-- `tests/darling-test.sh [GUEST_IMAGE_DIR]` — the RAM-backed suite with
+- `tests/darling-test.sh [GUEST_IMAGE_DIR]`: the RAM-backed suite with
   the guest on **macOS qemu inside Darling** (see the script header for
   the prerequisites); the host side runs natively on Linux.
-- `tests/darling-frontend-test.sh` — the **macOS front-end full stack**
+- `tests/darling-frontend-test.sh`: the **macOS front-end full stack**
   under Darling: install.command provisions the per-user layout, the
   installed universal2 bundle loads from its bundle path, and the
   front-end launches qemu and drives the plug-in (params, audio, state).
-- `python3 tests/cab-manager-mac-test.py` — the cab-manager macOS layout
+- `python3 tests/cab-manager-mac-test.py`: the cab-manager macOS layout
   and install branches (bundle wrappers, sidecars, runtime provisioning)
   under a temp root.
-- `./build.sh wintest GUEST_IMAGE_DIR` — the same suite through the **Win32
+- `python3 tests/cab-manager-clap-test.py`: the cab-manager CLAP payload
+  branch (local file:// catalog with an `assets.clap` zip, sidecar
+  `clap_id`, registry format, list/remove) under a temp root.
+- `./build.sh test` also runs the **CLAP guest** suite: `test_host_clap`
+  (bridge level, memfd + polling transports) and
+  `clap_frontend_clap_test` (front-end level: ids, ranges, text
+  conversion, note ports, latency/tail, lossless note events, state round
+  trip) against `tests/clap_test_plugin.c`, an aarch64 CLAP fixture.
+- `./build.sh wintest GUEST_IMAGE_DIR`: the same suite through the **Win32
   transport under Wine**: the MinGW `win-test.exe` maps the backing file with
   `CreateFileMapping`, launches the guest via `CreateProcess` and spins on
   the reply word. Wine cannot `CreateProcess` a Unix ELF and gives script
@@ -205,7 +255,7 @@ they were built with, on any host with qemu-user.
   script); on real Windows the front-end launches qemu-system-aarch64.exe
   directly. Uses a dedicated `WINEPREFIX` (default
   `~/.cache/cab-wineprefix`, override with `CAB_WINEPREFIX`).
-- `./build.sh real [plugin-id ...]` — installs real Open MPC aarch64
+- `./build.sh real [plugin-id ...]`: installs real Open MPC aarch64
   plug-ins **through cab-manager itself** into `build/real-root/` (downloads
   cached there; default set `poli-shhhhh` + `sinwarp`, override with
   `CAB_REAL_PLUGINS` or arguments), then runs against each installed
@@ -213,9 +263,9 @@ they were built with, on any host with qemu-user.
   save/load round trip, and a chunk byte-reproducibility check
   (`state_tool repro`: save+save and save+load+save must be identical).
   clap-validator also runs when available; its failures on real plug-ins
-  are reported, not fatal — real plug-ins have their own chunk quirks (a
+  are reported, not fatal: real plug-ins have their own chunk quirks (a
   validator crash/timeout is fatal).
-- `./build.sh validate [extra .clap ...]` — clap-validator over the built
+- `./build.sh validate [extra .clap ...]`: clap-validator over the built
   front-end and installed plug-ins; skips cleanly when not installed.
 - CI (`.github/workflows/ci.yml`) runs build + test + real in a Debian
   bookworm container on every push and pull request.
@@ -255,13 +305,13 @@ Artifacts:
 `dist/clap-arm64-bridge-<ver>-win-x86_64.zip`: the MinGW front-end, the
 guest image, cab-manager and an `install.bat`. On the Windows machine:
 
-1. Run `install.bat` — provisions `%LOCALAPPDATA%\ClapARMBridge\runtime`
+1. Run `install.bat`: provisions `%LOCALAPPDATA%\ClapARMBridge\runtime`
    (front-end, guest kernel + initramfs, qemu when bundled via
    `QEMU_WIN_DIR`; otherwise copy `qemu-system-aarch64.exe` + its DLLs
-   from a *patched* Windows qemu build into that runtime dir — stock
+   from a *patched* Windows qemu build into that runtime dir: stock
    builds such as qemu.weilnetz.de/w64 lack the required features, see
    Known limitations).
-2. `cab-manager.bat install <plugin-id>` — installs per-plug-in
+2. `cab-manager.bat install <plugin-id>`: installs per-plug-in
    front-ends + sidecars into `%LOCALAPPDATA%\Programs\Common\CLAP`
    (needs Python 3 with the py launcher). All cab-manager commands work
    on Windows; everything per-user lives under
@@ -277,20 +327,20 @@ guest image, cab-manager and an `install.bat`. On the Windows machine:
 Mac): the universal2 front-end bundle, the guest image, cab-manager and
 an `install.command`. On the Mac:
 
-1. Extract and run `install.command` — provisions
+1. Extract and run `install.command`: provisions
    `~/Library/Application Support/ClapARMBridge` (runtime + cab-manager;
-   qemu from the payload, `QEMU_MAC_DIR`, or Homebrew — `brew install
+   qemu from the payload, `QEMU_MAC_DIR`, or Homebrew: `brew install
    qemu` otherwise). Homebrew's fixed prefixes make this
    zero-configuration: the installer auto-detects qemu at
    `/opt/homebrew/bin` (Apple Silicon) or `/usr/local/bin` (Intel,
    both Homebrew, per-user) and `/opt/local/bin` (MacPorts,
-   system-wide). Manual installs are not auto-detected — copy the
+   system-wide). Manual installs are not auto-detected: copy the
    binary into the runtime dir. `QEMU_MAC_DIR`
    must hold a self-contained qemu: a Homebrew bottle references its
    Cellar dylibs by absolute path, so a copied bottle qemu launches
    only on Macs with Homebrew at the same prefix.
 2. `"$HOME/Library/Application Support/ClapARMBridge/cab-manager"
-   install <plugin-id>` (quote the path — it contains a space) —
+   install <plugin-id>` (quote the path: it contains a space),
    installs per-plug-in wrapper **bundles** + sidecars into
    `~/Library/Audio/Plug-Ins/CLAP`.
 3. Rescan the DAW's plug-in list. Unsigned build: Gatekeeper may warn
@@ -318,12 +368,12 @@ catalog and yabridgectl-style install/update:
 `list` shows each installed plug-in's **source**: `openmpc` (installed from
 the Open MPC catalog), `local file` (installed from a `--catalog file://...`
 catalog), or `manual` (a front-end in `~/.clap` that cab-manager did not
-install — its sidecar conf is read for name/uid when present). Legacy
+install: its sidecar conf is read for name/uid when present). Legacy
 installs without a recorded source are inferred from catalog membership.
 
 On the first `install`/`update`, the runtime (bridge, aarch64 sysroot,
 front-end) is copied **automatically** into `~/.local/share/clap-arm64-bridge`
-— from the packaged location `/usr/lib/clap-arm64-bridge` (RPM/DEB), a
+, from the packaged location `/usr/lib/clap-arm64-bridge` (RPM/DEB), a
 prefix/tarball install, or the project build dir. `cab-manager runtime`
 re-runs this manually, e.g. after upgrading the package (it also refreshes
 installed front-ends, whose protocol may have changed).
@@ -339,6 +389,13 @@ id carries the plug-in's **real VST2 uid** from the aarch64 build's manifest
 keeps the MPC plug-in's identity and projects transfer. Rescan the DAW's
 plug-in list after installing.
 
+CLAP payloads install the same way from catalogs whose version carries an
+`assets.clap` zip (an aarch64 `.clap` inside) plus a `clap_id` (the plug-in's
+own CLAP id, in the release manifest or the catalog version); the sidecar
+gets `clap_id = ...` instead of `uid = ...` and the front-end id is that CLAP
+id verbatim. A version shipping both assets installs the VST2 one. Local
+catalogs (`--catalog file://...`) work for CLAP payloads too.
+
 ### State and project transfer (x86_64 host ↔ arm64 MPC)
 
 The `clap.state` blob **is the plug-in's raw VST2 chunk**, passed through
@@ -348,7 +405,7 @@ Chunk-less plug-ins fall back to a bridge-specific parameter/program blob
 that runs on the MPC (emulated), the chunk bytes are identical on both sides:
 a state saved on the host loads on the MPC and vice versa. Parameter ids are
 the VST2 indices and values are normalized 0..1 on both sides, so automation
-maps 1:1 as well. DAW projects wrap the blob in their own format — extract it
+maps 1:1 as well. DAW projects wrap the blob in their own format: extract it
 with `state_tool`:
 
 ```sh
@@ -358,11 +415,18 @@ with `state_tool`:
 ./build/x86_64/state_tool ~/.clap/Grit-In.clap roundtrip          # self-test
 ```
 
-Caveat: the chunk's *contents* are the plug-in's own serialization — plug-ins
+Caveat: the chunk's *contents* are the plug-in's own serialization: plug-ins
 that don't store all params in their chunk (e.g. 6W6) behave the same on the
 MPC and the host. Plug-ins with **no chunk at all** fall back to a host-side
 blob (magic `CABP`: program index + all parameter values), so their state
 still persists through the DAW.
+
+CLAP guests keep their own state format end to end: the `clap.state` blob is
+the guest plug-in's own serialization (or a guest-synthesized parameter dump
+when it has no state extension), parameter ids and values are the plug-in's
+real ones on both sides, and the front-end id is the plug-in's own CLAP id,
+so a project saved on the host references the same identity the MPC-side
+CLAP host uses.
 
 ### Manual path: environment variables
 
@@ -381,7 +445,7 @@ Then install `clap-arm64-bridge.clap` into the DAW's CLAP path
 parameters in its generic plug-in UI.
 
 For a real Open MPC plug-in, use an **aarch64 (Gen2) build** and a sysroot
-with a glibc new enough for it — the bookworm sysroot exported by the build
+with a glibc new enough for it: the bookworm sysroot exported by the build
 works for plug-ins built against glibc ≤ 2.36. Plug-ins that need MPC OS
 specifics (the MPC screen skin, Q-Link display updates) lose those here; the
 audio engine, parameters and state chunks carry over.
@@ -394,7 +458,7 @@ image**, so every package gets that distro's glibc baseline:
 
 | Package | Built on | glibc baseline | Install |
 |---|---|---|---|
-| `dist/*.rpm` | Rocky Linux 8 | 2.28 — EL8/EL9, Fedora, recent openSUSE | `sudo dnf install dist/*.rpm` |
+| `dist/*.rpm` | Rocky Linux 8 | 2.28: EL8/EL9, Fedora, recent openSUSE | `sudo dnf install dist/*.rpm` |
 | `dist/*.deb` | Debian bookworm | 2.36 | `sudo apt install ./dist/*.deb` |
 | `dist/*-linux-x86_64.tar.gz` | bookworm | 2.36 | extract, then `./install.sh [PREFIX]` (default `~/.local`) |
 | `dist/*-macos.tar.gz` (+ `.dmg` on a Mac) | this host (zig) | n/a (Mach-O) | extract, run `install.command` |
@@ -410,7 +474,7 @@ the payload, `QEMU_MAC_DIR`, or Homebrew on the target Mac.
 The three Linux packages carry the same payload: the CLAP front-end, `bridge_aarch64`, the
 aarch64 sysroot (trimmed), `cab-manager`, man pages (`cab-manager(1)`,
 `clap-arm64-bridge(7)`) and the README/LICENSE. Requirements: `qemu-user`
-(qemu-aarch64) and python3 (3.6+ — cab-manager is compatible with EL8's
+(qemu-aarch64) and python3 (3.6+: cab-manager is compatible with EL8's
 stock interpreter). The per-user runtime is provisioned
 automatically on the first `cab-manager install` (from
 `/usr/lib/clap-arm64-bridge`); run `cab-manager runtime` manually to refresh
@@ -419,7 +483,7 @@ it after a package upgrade.
 Notes: minimal container images (docker library fedora/debian)
 strip man pages at install time (`tsflags=nodocs`, dpkg path-excludes); normal
 systems keep them. The RPM excludes the bundled aarch64 sysroot from
-rpm's automatic dependency generator — it is a private qemu runtime, not
+rpm's automatic dependency generator: it is a private qemu runtime, not
 system libraries.
 
 **Windows**: `packaging/build-windows-zip.sh [QEMU_WIN_DIR]` builds
@@ -429,19 +493,19 @@ builds it and uploads it as an artifact.
 
 ## Known limitations
 
-- **The RAM-backed transport is not implemented on Windows** — the Win32
+- **The RAM-backed transport is not implemented on Windows**: the Win32
   `BridgeInstance` rejects it (Windows uses ivshmem). macOS uses it;
   the minimal Windows qemu patch path (below) would use it instead of
   ivshmem.
 - **macOS: unsigned build, DMG needs a Mac.** The package script emits a
   tar.gz + install.command everywhere; a compressed .dmg is produced only
-  when the script runs on macOS (hdiutil) — no maintained HFS+ writer
+  when the script runs on macOS (hdiutil): no maintained HFS+ writer
   exists on Linux (libdmg-hfsplus segfaults on x86_64, Debian's hp*
   tools cannot read modern volumes, Darling's hdiutil is an
   attach/detach-only stub). Gatekeeper warns on first load of
   the unsigned bundle (right-click > Open). Also one VM per plug-in
   instance on macOS, like Windows.
-- **Windows needs a patched QEMU build — the main open risk.** Verified
+- **Windows needs a patched QEMU build: the main open risk.** Verified
   against qemu master: `memory-backend-file` is compiled only for POSIX
   hosts (`system/physmem.c`), so stock Windows builds (e.g.
   qemu.weilnetz.de) have *no* host-visible guest RAM at all;
@@ -449,7 +513,7 @@ builds it and uploads it as an artifact.
   virtfs/9p is restricted to Linux/macOS/FreeBSD hosts. The Win32
   host-side transport itself is proven end to end under Wine
   (`./build.sh wintest`, Linux qemu). The minimal path is one contained
-  qemu patch — port file-backed RAM to Win32 (MapViewOfFile) — combined
+  qemu patch: port file-backed RAM to Win32 (MapViewOfFile): combined
   with the RAM-backed transport (cab_shm.ko, no ivshmem/eventfd), a
   per-plug-in initramfs overlay instead of 9p, and the serial wake
   channel (stock virtio-serial). Avoiding the patch entirely means
@@ -463,7 +527,12 @@ builds it and uploads it as an artifact.
   is still pending. A crashed DAW also leaves its guest VMs running
   (no parent-death mechanism on Windows yet; macOS uses qemu's
   `-run-with exit-with-parent=on`, which needs qemu >= 7.2).
-- **No GUI extension** — the DAW's generic parameter UI is used.
+- **No GUI extension**: the DAW's generic parameter UI is used.
+- **CLAP guests**: first plug-in of a bundle only; one audio port per
+  direction (up to 8 channels); note inputs only (no note outputs, no
+  plug-in-to-host events); no thread-pool/timer/posix-fd host extensions;
+  param module strings dropped; presets travel as DAW state (CLAP has no
+  program concept); note expressions and param gestures are not bridged.
 - **One audio port** per direction, up to 8 channels, 32-bit float audio only
   (no `data64`). Activation is **refused** for blocks over 16384 frames
   (processing cannot honor them; refusing beats truncating audio).
@@ -529,7 +598,7 @@ vendor/clap/               vendored CLAP headers (MIT, see vendor/VENDORED.md)
 This project's own code is LGPL-3.0-or-later (see LICENSE). The VST2 interface declarations
 in `include/vst2_abi.h` are written from the interface's public,
 long-documented layout (as reimplemented by VeSTige and FST); Steinberg's VST2
-SDK is not used or redistributed. Hosted plug-ins keep their own licenses —
+SDK is not used or redistributed. Hosted plug-ins keep their own licenses,
 check each one before distributing (most Open MPC engines are
 GPL-3.0-compatible). The CLAP headers are MIT, vendored in `vendor/clap/`.
 

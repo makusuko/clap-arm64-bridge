@@ -1,12 +1,12 @@
 .\" SPDX-License-Identifier: LGPL-3.0-or-later
-.TH CLAP-ARM64-BRIDGE 7 "2026-12-22" "clap-arm64-bridge 0.5.0" "Miscellaneous"
+.TH CLAP-ARM64-BRIDGE 7 "2026-12-30" "clap-arm64-bridge 0.6.0" "Miscellaneous"
 .SH NAME
-clap-arm64-bridge \- run aarch64 VST2 plug-ins on x86_64 Linux hosts
+clap-arm64-bridge \- run aarch64 VST2 and CLAP plug-ins on x86_64 Linux hosts
 .SH DESCRIPTION
 .B clap-arm64-bridge
-hosts one aarch64 (ARM64) Linux VST2 plug-in — for example an Open MPC
-plug-in built for Akai MPC OS standalones — inside CLAP-capable DAWs on
-x86_64 Linux. A native x86_64 CLAP front-end
+hosts one aarch64 (ARM64) Linux plug-in (a VST2 plug-in such as an Open
+MPC plug-in built for Akai MPC OS standalones, or a CLAP plug-in) inside
+CLAP-capable DAWs on x86_64 Linux. A native x86_64 CLAP front-end
 .I clap-arm64-bridge.clap
 talks over a shared memfd + futex protocol to
 .I bridge_aarch64
@@ -19,13 +19,21 @@ from the Open MPC catalog into
 .IR ~/.clap .
 Each install is a copy of the front-end plus a
 .I <name>.clap.conf
-sidecar (plugin/bridge/sysroot/qemu/uid/id/name). The CLAP plug-in id
-carries the plug-in's real VST2 uid, so host and MPC identities match
-and project state transfers: for plug-ins with VST2 chunk support the
-clap.state blob is the plug-in's raw VST2 chunk, byte-identical on host
-and MPC. Chunk-less plug-ins fall back to a bridge-specific
+sidecar (plugin/bridge/sysroot/qemu/uid/clap_id/id/name). The CLAP plug-in
+id carries the plug-in's real VST2 uid (VST2 payloads) or its own CLAP id
+verbatim (CLAP payloads, sidecar key clap_id), so host and MPC identities
+match and project state transfers: for plug-ins with VST2 chunk support
+the clap.state blob is the plug-in's raw VST2 chunk, byte-identical on
+host and MPC. Chunk-less VST2 plug-ins fall back to a bridge-specific
 parameter/program blob (marked with a CABP magic), which is host-only
-and not MPC-transferable.
+and not MPC-transferable. CLAP payloads keep their own parameter ids,
+ranges, note ids and state blobs; the guest synthesizes a parameter dump
+when a CLAP plug-in has no clap.state extension.
+.PP
+The guest detects the format by entry symbol (clap_entry vs
+VSTPluginMain). CLAP guests are limited to the first plug-in of a
+bundle, one audio port per direction (up to 8 channels), note inputs
+only (no note outputs, no plug-in to host events), and no GUI.
 .SH FILES
 .TP
 .I /usr/lib/clap-arm64-bridge/

@@ -1,10 +1,11 @@
 # clap-arm64-bridge
 
-Run aarch64 Linux VST2 plug-ins (e.g. Open MPC plug-ins for Akai MPC OS) on an
-x86_64 Linux, Windows or macOS host inside CLAP-capable DAWs: a native CLAP
-front-end, the real plug-in in a qemu-user process (Linux) or a
-qemu-system-aarch64 guest (Windows/macOS), shared memory between them. See
-README.md for the architecture.
+Run aarch64 Linux VST2 and CLAP plug-ins (e.g. Open MPC plug-ins for Akai
+MPC OS, or CLAP plug-ins like melodee-modules) on an x86_64 Linux, Windows
+or macOS host inside CLAP-capable DAWs: a native CLAP front-end, the real
+plug-in in a qemu-user process (Linux) or a qemu-system-aarch64 guest
+(Windows/macOS), shared memory between them. See README.md for the
+architecture.
 
 - Build: `./build.sh` (auto: podman/Debian bookworm when the local aarch64
   sysroot is missing), `./build.sh podman`, `./build.sh local`.
@@ -14,8 +15,11 @@ README.md for the architecture.
   (run under Wine) against the native one.
   macOS cross-build: `./build.sh macos` (zig + llvm-lipo; universal2 .clap
   bundle + clap_host_test).
-- Test: `./build.sh test` — bridge end-to-end + CLAP front-end tests on the
-  host; both must print `RESULT: ALL PASS`. `./build.sh real` additionally
+- Test: `./build.sh test`: bridge end-to-end + CLAP front-end tests on the
+  host, in both guest formats (VST2 `test_gain.so` and CLAP
+  `test_gain.clap` from `tests/clap_test_plugin.c`; `test_host_clap` mirrors
+  `test_host`'s argv layout: [REF_PLUGIN] [SHM_PATH], ref unused); all must
+  print `RESULT: ALL PASS`. `./build.sh real` additionally
   installs real Open MPC plug-ins via cab-manager into `build/real-root/`
   (network, cached) and smoke/params/state-tests them;
   `./build.sh validate` runs clap-validator when available. CI
@@ -23,18 +27,18 @@ README.md for the architecture.
   `windows` job (MinGW build, Wine transport test, zip packaging).
 - System-VM tests: `tools/build-guest-image.sh [OUTDIR]` builds the guest
   image (default `build/guest-image/`; downloads the Debian arm64 kernel
-  over HTTPS with a pinned sha256 — override both via CAB_KERNEL_DEB_URL /
+  over HTTPS with a pinned sha256: override both via CAB_KERNEL_DEB_URL /
   CAB_KERNEL_DEB_SHA256 when bumping the kernel, and the matching
   linux-headers/linux-kbuild debs via CAB_HEADERS_*_DEB_URL /
-  CAB_KBUILD_DEB_URL — `cab_shm.ko` is built against those exact
+  CAB_KBUILD_DEB_URL: `cab_shm.ko` is built against those exact
   headers, vermagic and modversions must match the booted kernel);
   `tests/vm-test.sh DIR` (ivshmem, Linux host side), `tests/ram-test.sh DIR`
   (RAM-backed transport) and `./build.sh wintest DIR` (Win32 side under
   Wine) run the full bridge suite against it. `tests/darling-test.sh DIR`
   runs the RAM-backed suite with the guest on macOS qemu under Darling
   (prerequisites in the script header). All stage the test plug-in into a
-  host directory shared read-only over 9p at `/plugins` — the same path
-  the Windows front-end uses for installed plug-ins — so the tests
+  host directory shared read-only over 9p at `/plugins`: the same path
+  the Windows front-end uses for installed plug-ins: so the tests
   exercise the production plug-in path. The Wine harness needs two helpers
   (built by win-test.sh): a stay-alive PE launcher (Wine gives shebang-script children
   a handle that signals immediately, which would make the bridge's
@@ -47,11 +51,11 @@ README.md for the architecture.
   the guest, spin on the reply word with SwitchToThread. Command lines are
   built with MSVCRT-compatible quoting (quoteArg: backslashes double before
   quotes and the closing quote). The front-end allocates the backing file
-  exclusively (CREATE_NEW + retry — each installed .clap is its own DLL
+  exclusively (CREATE_NEW + retry: each installed .clap is its own DLL
   with its own counter, so names must not collide across wrappers in one
   DAW process), pre-sizes it to the power-of-two ivshmem region in the temp
   dir and deletes it on unload (after waiting out TerminateProcess).
-  **Open risk:** stock Windows qemu cannot run this transport — verified
+  **Open risk:** stock Windows qemu cannot run this transport: verified
   against qemu master: memory-backend-file is POSIX-only
   (system/physmem.c), so Win32 builds have no file-backed guest RAM;
   ivshmem-plain also needs eventfd (qemu#666, open) and virtfs/9p is
@@ -74,7 +78,37 @@ README.md for the architecture.
   on x86_64, aarch64 **and Windows (MinGW)**; `build.sh` verifies this by
   diffing `tests/layout_dump.c` output across architectures (the MinGW dump
   runs under Wine in `./build.sh windows`). Only fixed-width fields in that
-  struct, ever.
+  struct, ever. Protocol is at v2 (magic 'CAB2'): bump the magic whenever
+  the struct or command semantics change, so mixed-version host/guest pairs
+  fail cleanly on the magic check instead of corrupting the block.
+- **CLAP guest mode** (protocol v2): the guest detects the plug-in format by
+  entry symbol (`clap_entry` vs `VSTPluginMain`, CLAP wins when both) and
+  reports it in OPEN's i6 (`BridgeFormat`). CLAP mode adds commands
+  (CLAP_PARAM_*, ACTIVATE/DEACTIVATE/START/STOP_PROCESS, RESET,
+  NOTE_PORT_*, PLUGIN_ID), a lossless event carrier (`BridgeClapEvent`
+  slots in `clapEvents[]`: note ids, double velocities, param ids and
+  opaque 64-bit cookies) and a `hostRequests` word: the guest accumulates
+  `BridgeHostRequest` bits during a command and publishes them with the
+  reply; the host harvests them (atomic exchange) after every reply.
+  Guest CLAP host lives in `src/bridge/bridge_clap.c` (vendored CLAP
+  headers, MIT, `vendor/clap`): first plug-in of a bundle, ≤1 audio port
+  per direction ≤8 channels, note inputs only, no plug-in→host events, no
+  thread-pool/timer/posix-fd host extensions; plug-ins without clap.state
+  get a guest-synthesized parameter dump (magic 'CABCLAP1'). Param cookies
+  travel as opaque bits (u0 in CLAP_PARAM_INFO, BridgeClapEvent.cookie):
+  only the guest dereferences them. CLAP param values are set through the
+  plug-in's params flush (events), never a setter. The front-end
+  (clap_entry.cpp) switches on `info.format`: real ids/ranges/flags, direct
+  value_to_text/text_to_value, processClap event pass-through, real
+  activate/start/stop/reset commands; VST2 mode keeps the normalized
+  params + MIDI translation + probe/textmap machinery. Sidecar key
+  `clap_id` (env CAB_CLAP_ID) makes the front-end id the guest's own CLAP
+  id verbatim. `bridge_aarch64 --describe PLUGIN` prints format+identity.
+- `tools/cab_manager.py` also installs CLAP payloads: catalog versions
+  with `assets.clap` (zip holding an aarch64 .clap) + `clap_id` (release
+  manifest `clap_id`/`clap` fields or catalog version key; validated: no
+  control chars); VST2 `assets.aarch64` wins when both exist. Registry
+  entries carry `format` + `clap_id`; `list` shows both.
 - FUTEX_WAIT blocks while the word *equals* the expected value: wait on the
   value just read, never on the value being waited for.
 - The shared futexes must stay shared (non-PRIVATE): both processes map the
@@ -84,14 +118,14 @@ README.md for the architecture.
   mmaps the shared block from a file (an ivshmem BAR via sysfs
   `resource2` under qemu-system, or a plain file) and **polls** the sequence
   words; the host side is `BridgeInstance` with `shmPath` (polling) or
-  `launchCmd` (qemu-system launch). No futexes cross that boundary — never
+  `launchCmd` (qemu-system launch). No futexes cross that boundary: never
   add any. **Serial wake (optional)**: a virtconsole (`/dev/hvc0`,
   virtio_console.ko in the initramfs) whose chardev is a UDP socket on
-  localhost lets the guest block on `read()` instead of spinning — the
+  localhost lets the guest block on `read()` instead of spinning: the
   host sends one-byte datagrams after each request publish and every
   ~10 ms while spinning on the reply word (idle VM: ~100% → ~0.4% CPU
   under TCG, measured). Two ports are required: qemu binds wakePort
-  (localport) and **connects** to readyPort (remote) — a connected UDP
+  (localport) and **connects** to readyPort (remote): a connected UDP
   socket only accepts datagrams from that peer, so the host binds its
   wake socket to readyPort and sends to wakePort. The guest waits with
   poll(…, 1 s) and re-checks the request word after every wake and
@@ -99,7 +133,7 @@ README.md for the architecture.
   to ≤1 s extra latency instead of a deadlock; without the channel (or
   if the tty open/config fails) the guest polls as before. Front-ends
   pick both ports via `BridgeInstance::pickUdpPort()` and retry the
-  launch with a fresh pair on a bind race — including when qemu dies at
+  launch with a fresh pair on a bind race: including when qemu dies at
   startup (wakePort race: `BridgeInstance::guestDied()` distinguishes
   it from plug-in errors and our own timeouts; pluginInit/ensureOpen
   retry open() only on observed guest death, VM transports only).
@@ -112,65 +146,65 @@ README.md for the architecture.
   (pwrite 0x0006 at config offset 0x04) or every BAR read returns
   0xffffffff. The BAR maps as **device memory** on arm64: wide, unaligned
   or SIMD accesses fault, so no pointer into the block may escape to
-  libc/plug-in code in --map mode — bulk data bounces through
+  libc/plug-in code in --map mode: bulk data bounces through
   normal-memory buffers with aligned 32-bit copies (shm_read/shm_write
   in bridge_main.c). Scalar field accesses stay direct. `tests/vm-test.sh`
   runs the full bridge suite against a qemu-system guest this way.
   The guest image (`tools/build-guest-image.sh` + `tools/guest/init.c`)
   boots the Debian arm64 kernel, loads the 9p module chain
   (netfs, fscache, 9pnet, 9p, virtio_pci_legacy_dev, virtio_pci_modern_dev,
-  virtio_pci, 9pnet_virtio — order follows the kernel build's depends)
+  virtio_pci, 9pnet_virtio: order follows the kernel build's depends)
   with finit_module and mounts the host plug-in share read-only at
   `/plugins` before exec'ing the bridge; a failed mount is a warning, not
   fatal (the baked-in test plug-in still runs).
-- Third transport (RAM-backed, for qemu without ivshmem — macOS): the
+- Third transport (RAM-backed, for qemu without ivshmem: macOS): the
   whole guest RAM is a host-visible backing file
   (`-machine virt,memory-backend=mem` + `memory-backend-file,share=on`).
   `/dev/mem` cannot map System RAM on arm64 (strict devmem refuses it,
   `iomem=relaxed` does not help) and `memmap=` is not parsed there, so
   `tools/guest/cab_shm.c` (cab_shm.ko, in the initramfs) carves the block
   out of the guest RAM itself: `alloc_pages_exact` (physically contiguous,
-  every page refcounted — plain high-order `alloc_pages` refcounts only
+  every page refcounted: plain high-order `alloc_pages` refcounts only
   the head page and `vm_insert_page` then fails with EINVAL on the tails)
   plus a `/dev/cab_shm` misc device whose mmap `vm_insert_page`s the
   pages cacheable. The guest init (cmdline token `cab_shm`; `/proc/cmdline`
-  ends with a newline — parse token boundaries with isspace) reads the
+  ends with a newline: parse token boundaries with isspace) reads the
   block's physical address from the device, writes it to the rw `cabctl`
   9p share (tmp file + rename, so the host never reads a partial write),
   then acquire-polls the magic word; the host (`BridgeInstance` with
   `ramBase` + `shmAddrFile`) polls the share, maps the block at
   phys − ramBase inside the backing file and release-stores the magic
   after the memset. The mapping is normal cacheable memory (unlike the
-  ivshmem BAR), but the shm_read/shm_write bounce path stays — it is
+  ivshmem BAR), but the shm_read/shm_write bounce path stays: it is
   shared with --map mode. Not implemented on the Win32 side (Windows
   keeps ivshmem). The transport is host-arch independent (works on
   Apple Silicon); for acceleration, query `qemu-system-aarch64 -accel
   help` and pass `-machine accel=hvf:tcg` when hvf is listed (the Homebrew
-  macOS bottle is TCG-only) — tests/ram-test.sh and tests/vm-test.sh do
+  macOS bottle is TCG-only): tests/ram-test.sh and tests/vm-test.sh do
   this detection; a future macOS front-end must do the same.
 - The exported `build/aarch64-sysroot` is a **runtime** prefix, trimmed by
   `trim_sysroot` in build.sh to the ELF loader + versioned shared libraries
   (~6 MB): no headers, binaries, static libs or sanitizers. Keep it that
-  small — guest images and packages copy it.
+  small: guest images and packages copy it.
 - Sequence words (`request`/`reply`) are published with `__ATOMIC_RELEASE`
   and observed with `__ATOMIC_ACQUIRE` on both sides; payload fields are
-  ordered against them. A command timeout kills the bridge child — never
+  ordered against them. A command timeout kills the bridge child: never
   reuse the shared block while the child may still be running.
 - Text-conversion probes are single atomic bridge commands
-  (`PROBE_TEXT`/`PROBE_PARSE`: set, read, restore child-side) — never split
+  (`PROBE_TEXT`/`PROBE_PARSE`: set, read, restore child-side): never split
   them into separate host-side commands, or automation can interleave.
 - `cab-manager runtime` refreshes installed front-ends: protocol/command
   changes invalidate stale .clap copies.
 - Activation refuses blocks over `BRIDGE_MAX_FRAMES`; processing must never
   silently truncate audio.
-- LGPL-3.0-or-later licensed own code; never vendor Steinberg's VST2 SDK — the ABI
+- LGPL-3.0-or-later licensed own code; never vendor Steinberg's VST2 SDK: the ABI
   declarations in `include/vst2_abi.h` are written from the public layout.
 - `tools/cab_manager.py` is the catalog + install CLI (stdlib only; built
   into the single-file `build/cab-manager` zipapp by `./build.sh manager`,
   python 3.6-compatible). Test it with `--root <tmp>` and
   `--catalog file://...` so nothing touches the real ~/.clap. The sidecar's
   `uid` must be the plug-in's real VST2 uniqueId (hex, from the release
-  manifest, catalog manifest as fallback) — the CLAP id derives from it so
+  manifest, catalog manifest as fallback): the CLAP id derives from it so
   host and MPC identities match; reject installs without a valid uid.
   Installs stage into a temp dir and swap, so a failed reinstall keeps the
   previous files. A parent's `--version` never propagates to dependencies.
@@ -181,7 +215,7 @@ README.md for the architecture.
   `%LOCALAPPDATA%\ClapARMBridge` (runtime\, plugins\, cache\,
   installed.json, .cab-manager.lock). The nt root lock uses
   msvcrt.locking on byte 0 (fcntl/msvcrt are imported only inside their own
-  branch — neither exists on the other platform); `rename_with_retry`
+  branch: neither exists on the other platform); `rename_with_retry`
   retries locked-file renames on Windows only (a DAW maps loaded .clap
   files); the nt runtime install copies the whole source dir flat (a
   Windows qemu build needs its DLLs next to the .exe) after validating the
@@ -207,6 +241,8 @@ README.md for the architecture.
   segfaults, Debian hp* tools cannot read modern volumes; Darling's
   hdiutil is a stub with attach/detach only, no create). Tests:
   `tests/darling-frontend-test.sh` (full macOS stack under Darling:
-  installer + installed bundle + VM + plug-in) and
-  `python3 tests/cab-manager-mac-test.py`.
+  installer + installed bundle + VM + plug-in),
+  `python3 tests/cab-manager-mac-test.py` and
+  `python3 tests/cab-manager-clap-test.py` (CLAP payload install from a
+  local file:// catalog under a temp root).
 - Four-space indentation. Conventional Commits.
