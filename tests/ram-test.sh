@@ -59,9 +59,10 @@ SHM="$WORK/guestram.bin"
 truncate -s "$RAM_BYTES" "$SHM"
 
 cp "$IMG/vmlinuz" "$IMG/initramfs.cpio.gz" "$WORK/"
-[ -f build/aarch64/test_gain.so ] || { echo "ram-test: run ./build.sh local first" >&2; exit 2; }
+[ -f build/aarch64/test_gain.so ] && [ -f build/aarch64/test_gain.clap ] \
+    || { echo "ram-test: run ./build.sh local first" >&2; exit 2; }
 mkdir "$WORK/plugdir" "$WORK/ctldir"
-cp build/aarch64/test_gain.so "$WORK/plugdir/"
+cp build/aarch64/test_gain.so build/aarch64/test_gain.clap "$WORK/plugdir/"
 
 # cab_shm selects the RAM-backed transport in the guest init; the ctl
 # share carries the block address back to the host.
@@ -102,10 +103,20 @@ LAUNCH="$LAUNCH -device virtio-serial-pci,id=wakebus -device virtconsole,bus=wak
 echo "== RAM-backed bridge test (guest RAM as backing file, cab_shm.ko carveout, polling transport) =="
 echo "   guest image: $IMG (RAM ${RAM_MB}M at $RAM_BASE)"
 kill "$WAKE_HOLDER" 2>/dev/null; wait "$WAKE_HOLDER" 2>/dev/null # release the ports
+rc=0
 CAB_RAM_BASE="$RAM_BASE" CAB_SHM_ADDR_FILE="$WORK/ctldir/addr" CAB_VM_LAUNCH="$LAUNCH" \
     CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
-    ./build/x86_64/test_host - - - /plugins/test_gain.so - "$SHM"
-rc=$?
+    ./build/x86_64/test_host - - - /plugins/test_gain.so - "$SHM" || rc=$?
+if [ $rc -eq 0 ]; then
+    echo "== RAM-backed bridge test (CLAP guest plug-in) =="
+    # The first run unlinked the backing file and the ctl address; fresh
+    # ones for the second boot.
+    truncate -s "$RAM_BYTES" "$SHM"
+    rm -f "$WORK/ctldir/addr"
+    CAB_RAM_BASE="$RAM_BASE" CAB_SHM_ADDR_FILE="$WORK/ctldir/addr" CAB_VM_LAUNCH="$LAUNCH" \
+        CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
+        ./build/x86_64/test_host_clap - - - /plugins/test_gain.clap - "$SHM" || rc=$?
+fi
 if [ $rc -ne 0 ]; then
     echo "--- guest serial log (last 30 lines) ---"
     tail -30 "$WORK/serial.log" 2>/dev/null

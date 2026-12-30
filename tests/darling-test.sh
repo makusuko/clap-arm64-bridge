@@ -67,7 +67,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$W/plugdir" "$W/ctldir"
 cp "$IMG/vmlinuz" "$IMG/initramfs.cpio.gz" "$W/"
-cp build/aarch64/test_gain.so "$W/plugdir/"
+cp build/aarch64/test_gain.so build/aarch64/test_gain.clap "$W/plugdir/"
 truncate -s 536870912 "$W/guestram.bin"
 
 # Inside Darwin the host root is /Volumes/SystemRoot.
@@ -109,13 +109,24 @@ EOF
 
 echo "== RAM-backed bridge test through macOS qemu (Darling) =="
 kill "$WAKE_HOLDER" 2>/dev/null; wait "$WAKE_HOLDER" 2>/dev/null # release the ports
+rc=0
 printf '%s\n' "$CMDS" | env \
     CAB_RAM_BASE=0x40000000 \
     CAB_SHM_ADDR_FILE="$W/ctldir/addr" \
     CAB_VM_LAUNCH="$DARLING shell" \
     CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
-    ./build/x86_64/test_host - - - /plugins/test_gain.so - "$W/guestram.bin"
-rc=$?
+    ./build/x86_64/test_host - - - /plugins/test_gain.so - "$W/guestram.bin" || rc=$?
+if [ $rc -eq 0 ]; then
+    echo "== RAM-backed bridge test through macOS qemu (CLAP guest plug-in) =="
+    truncate -s 536870912 "$W/guestram.bin"
+    rm -f "$W/ctldir/addr"
+    printf '%s\n' "$CMDS" | env \
+        CAB_RAM_BASE=0x40000000 \
+        CAB_SHM_ADDR_FILE="$W/ctldir/addr" \
+        CAB_VM_LAUNCH="$DARLING shell" \
+        CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
+        ./build/x86_64/test_host_clap - - - /plugins/test_gain.clap - "$W/guestram.bin" || rc=$?
+fi
 if [ $rc -ne 0 ]; then
     echo "--- guest serial log (last 25 lines) ---"
     tail -25 "$W/serial.log" 2>/dev/null

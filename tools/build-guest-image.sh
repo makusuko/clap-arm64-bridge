@@ -82,7 +82,8 @@ if [ "${CAB_GUEST_INNER:-0}" != 1 ]; then
 fi
 
 # ---- inner: the actual build ----
-[ -x build/aarch64/bridge_aarch64 ] && [ -f build/aarch64/test_gain.so ] || ./build.sh local
+[ -x build/aarch64/bridge_aarch64 ] && [ -f build/aarch64/test_gain.so ] \
+    && [ -f build/aarch64/test_gain.clap ] || ./build.sh local
 
 # The bridge must have --map mode (a stale pre---map binary mmaps fd 0
 # and fails with ENODEV inside the guest).
@@ -149,6 +150,7 @@ aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Iinclude -o "$R/init" tools/gue
 cp build/aarch64/bridge_aarch64 "$R/bridge_aarch64"
 cp "$WORK/modsrc/cab_shm.ko" "$R/lib/modules/cab_shm.ko"
 cp build/aarch64/test_gain.so "$R/plugin/test_gain.so"
+cp build/aarch64/test_gain.clap "$R/plugin/test_gain.clap"
 cp -L "$LIBS/ld-linux-aarch64.so.1" "$R/lib/"
 for l in libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 libgcc_s.so.1 libgomp.so.1 libstdc++.so.6; do
     cp -L "$LIBS/$l" "$R/lib/aarch64-linux-gnu/$l"

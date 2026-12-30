@@ -18,10 +18,11 @@
 #   size.txt           power-of-two ivshmem region size, >= sizeof
 #                      (BridgeShared) (see include/bridge_protocol.h)
 #
-# The test plug-in reaches the guest through the same 9p share the
+# The test plug-ins reach the guest through the same 9p share the
 # Windows front-end uses for installed plug-ins: the host stages
-# build/aarch64/test_gain.so into a directory shared read-only at
-# /plugins, and the bridge opens /plugins/test_gain.so.
+# build/aarch64/test_gain.so (VST2) and build/aarch64/test_gain.clap
+# (CLAP) into a directory shared read-only at /plugins, and the bridge
+# opens /plugins/test_gain.so resp. /plugins/test_gain.clap.
 #
 # Usage: tests/vm-test.sh GUEST_IMAGE_DIR
 set -u
@@ -64,9 +65,10 @@ truncate -s "$SIZE" "$SHM"
 # command is parsed by the test harness; quotes group spaces, but
 # space-free paths keep it simple).
 cp "$IMG/vmlinuz" "$IMG/initramfs.cpio.gz" "$WORK/"
-[ -f build/aarch64/test_gain.so ] || { echo "vm-test: run ./build.sh local first" >&2; exit 2; }
+[ -f build/aarch64/test_gain.so ] && [ -f build/aarch64/test_gain.clap ] \
+    || { echo "vm-test: run ./build.sh local first" >&2; exit 2; }
 mkdir "$WORK/plugdir"
-cp build/aarch64/test_gain.so "$WORK/plugdir/"
+cp build/aarch64/test_gain.so build/aarch64/test_gain.clap "$WORK/plugdir/"
 LAUNCH="$QEMU -machine virt$MACHINE_ACCEL -cpu $CPU -m 512M -smp 2"
 LAUNCH="$LAUNCH -display none -serial file:$WORK/serial.log -nic none"
 LAUNCH="$LAUNCH -kernel $WORK/vmlinuz -initrd $WORK/initramfs.cpio.gz"
@@ -104,9 +106,16 @@ LAUNCH="$LAUNCH -device virtio-serial-pci,id=wakebus -device virtconsole,bus=wak
 echo "== system-VM bridge test (qemu-system + ivshmem + 9p share, polling transport) =="
 echo "   guest image: $IMG (region $SIZE bytes)"
 kill "$WAKE_HOLDER" 2>/dev/null; wait "$WAKE_HOLDER" 2>/dev/null # release the ports
+rc=0
 CAB_VM_LAUNCH="$LAUNCH" CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
-    ./build/x86_64/test_host - - - /plugins/test_gain.so - "$SHM"
-rc=$?
+    ./build/x86_64/test_host - - - /plugins/test_gain.so - "$SHM" || rc=$?
+if [ $rc -eq 0 ]; then
+    echo "== system-VM bridge test (CLAP guest plug-in) =="
+    # The first run unlinked the backing file; re-create it pre-sized.
+    truncate -s "$SIZE" "$SHM"
+    CAB_VM_LAUNCH="$LAUNCH" CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
+        ./build/x86_64/test_host_clap - - - /plugins/test_gain.clap - "$SHM" || rc=$?
+fi
 if [ $rc -ne 0 ]; then
     echo "--- guest serial log (last 30 lines) ---"
     tail -30 "$WORK/serial.log" 2>/dev/null

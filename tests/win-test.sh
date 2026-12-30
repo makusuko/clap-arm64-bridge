@@ -114,9 +114,10 @@ chmod +x "$WORK/launch-qemu.sh"
 # Stage the image under the space-free $WORK: the launch command is split
 # on spaces by the test harness, so no token may contain a space.
 cp "$IMG/vmlinuz" "$IMG/initramfs.cpio.gz" "$WORK/"
-[ -f build/aarch64/test_gain.so ] || { echo "win-test: run ./build.sh local first" >&2; exit 2; }
+[ -f build/aarch64/test_gain.so ] && [ -f build/aarch64/test_gain.clap ] \
+    || { echo "win-test: run ./build.sh local first" >&2; exit 2; }
 mkdir "$WORK/plugdir"
-cp build/aarch64/test_gain.so "$WORK/plugdir/"
+cp build/aarch64/test_gain.so build/aarch64/test_gain.clap "$WORK/plugdir/"
 SHM="$WORK/shm.bin"
 truncate -s "$SIZE" "$SHM"
 
@@ -163,10 +164,17 @@ LAUNCH="$LAUNCH -device virtio-serial-pci,id=wakebus -device virtconsole,bus=wak
 echo "== windows transport test under Wine (file mapping + CreateProcess + spin) =="
 echo "   guest image: $IMG (region $SIZE bytes), WINEPREFIX=$WINEPREFIX"
 kill "$WAKE_HOLDER" 2>/dev/null; wait "$WAKE_HOLDER" 2>/dev/null # release the ports
+rc=0
 CAB_VM_LAUNCH="$LAUNCH" CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
     wine ./build/windows/win-test.exe \
-    - - - /plugins/test_gain.so - "$(Z "$SHM")"
-rc=$?
+    - - - /plugins/test_gain.so - "$(Z "$SHM")" || rc=$?
+if [ $rc -eq 0 ]; then
+    echo "== windows transport test under Wine (CLAP guest plug-in) =="
+    truncate -s "$SIZE" "$SHM"
+    CAB_VM_LAUNCH="$LAUNCH" CAB_WAKE_PORT="$WAKE_PORT" CAB_READY_PORT="$READY_PORT" \
+        wine ./build/windows/test_host_clap.exe \
+        - - - /plugins/test_gain.clap - "$(Z "$SHM")" || rc=$?
+fi
 if [ $rc -ne 0 ]; then
     echo "--- guest serial log (last 30 lines) ---"
     tail -30 "$WORK/serial.log" 2>/dev/null
