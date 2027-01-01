@@ -754,6 +754,7 @@ include/bridge_protocol.h  the shared-memory command protocol
 include/bridge_sync.h      futex wait/wake helpers
 src/bridge/bridge_main.c   the aarch64 bridge process (VST2 host side)
 src/host/bridge_instance.* the native host side of the protocol
+src/host/bridge_core.*     shared front-end core (settings, VM launch, bridge open)
 src/host/clap_entry.cpp    the CLAP front-end plug-in
 tests/test_plugin.c        a tiny VST2 gain plug-in (built for both arches)
 tests/test_host.cpp        bridge end-to-end test, vs the native build

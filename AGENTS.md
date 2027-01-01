@@ -73,7 +73,7 @@ shared memory between them. See README.md for the architecture.
   cannot CreateProcess a Unix ELF). On real Windows the front-end launches
   qemu-system-aarch64.exe directly. Wine file-mapping write-back is lazy:
   keep the process alive after writing the shared block (the spin does).
-- Win32 transport (`#ifdef _WIN32` in bridge_instance.cpp/clap_entry.cpp):
+- Win32 transport (`#ifdef _WIN32` in bridge_instance.cpp/bridge_core.cpp):
   CreateFileMapping/MapViewOfFile for the shared block, CreateProcess for
   the guest, spin on the reply word with SwitchToThread. Command lines are
   built with MSVCRT-compatible quoting (quoteArg: backslashes double before
@@ -128,7 +128,12 @@ shared memory between them. See README.md for the architecture.
   (clap_entry.cpp) switches on `info.format`: real ids/ranges/flags, direct
   value_to_text/text_to_value, processClap event pass-through, real
   activate/start/stop/reset commands; VST2 mode keeps the normalized
-  params + MIDI translation + probe/textmap machinery. Config key
+  params + MIDI translation + probe/textmap machinery. Shared host-side
+  machinery (settings/config/env, tracing, runtime freshness, VM launch,
+  bridge open with retry) lives in `src/host/bridge_core.{h,cpp}`
+  (namespace `cab`, explicit `const Settings&`, no global Settings) so
+  further format front-ends reuse it; the CLAP descriptor, params,
+  probes, presets and callbacks stay in clap_entry.cpp. Config key
   `clap_id` (env CAB_CLAP_ID) makes the front-end id the guest's own CLAP
   id verbatim. `bridge_aarch64 --describe PLUGIN` prints
   format+identity+description. Descriptor marker: the description carries
@@ -196,7 +201,7 @@ shared memory between them. See README.md for the architecture.
   Verified end to end by tests/sandbox-test.sh (probe exec'd as the
   bridge child; skips on kernels without Landlock).
 - **Phase 0 measurement infra**: `CAB_TRACE` / config key `trace`
-  (clap_entry.cpp traceEvent; off by default; 1/true/on/yes = default
+  (bridge_core.cpp traceEvent; off by default; 1/true/on/yes = default
   path `<tmp>/cab-trace-<pid>.log`, other values = path; never called
   from audio-thread callbacks, mutex-serialized for indexer threads;
   single write() per line with O_APPEND, 8 MiB cap, file created 0600
@@ -265,7 +270,7 @@ shared memory between them. See README.md for the architecture.
   with finit_module and mounts the host plug-in share read-write at
   `/plugins` before exec'ing the bridge; a failed mount is a warning, not
   fatal (the baked-in test plug-in still runs). The share is always the
-  plug-in's own payload directory (resolveGuestPlugin in clap_entry.cpp),
+  plug-in's own payload directory (resolveGuestPlugin in bridge_core.cpp),
   so guest writes stay inside that tree on the host.
 - Third transport (RAM-backed, for qemu without ivshmem: macOS): the
   whole guest RAM is a host-visible backing file
@@ -337,7 +342,7 @@ shared memory between them. See README.md for the architecture.
   arguments it updates only those. `runtime --if-stale` (the front-end's
   spawn) refreshes only a runtime that already carries this source's
   marker: never provisions, never adopts a legacy runtime, never touches
-  another source's runtime. The Linux front-end (clap_entry.cpp,
+  another source's runtime. The Linux front-end (bridge_core.cpp,
   checkRuntimeFreshness) repeats the hash comparison once per plug-in
   module at init (each wrapper is its own dlopen'ed module) and, when
   stale, spawns `cab-manager [--root R] runtime --if-stale --from
@@ -375,7 +380,7 @@ shared memory between them. See README.md for the architecture.
   (persistent, warm). Residual risk, unverified without a Mac: whether
   llvm-lipo preserves signature validity in the universal binary; if a
   real Mac rejects it, re-sign ad hoc after lipo (rcodesign). The `__APPLE__`
-  path in clap_entry.cpp launches qemu with the RAM-backed transport
+  path in bridge_core.cpp launches qemu with the RAM-backed transport
   (`-machine virt,accel=hvf:tcg,memory-backend=mem`, `-cpu max`, per-instance
   mkdtemp dir with guestram.bin + ctl share, removed via removeVmTemp when
   the bridge dies); bridge_instance.cpp compiles out memfd_create/prctl/

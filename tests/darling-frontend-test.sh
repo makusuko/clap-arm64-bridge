@@ -7,7 +7,7 @@
 # inside `darling shell`; the front-end launches the macOS qemu (also
 # inside Darling), boots the guest and drives the aarch64 test plug-in
 # through the RAM-backed transport -- the exact code path a real macOS
-# DAW would take (__APPLE__ vmSetup in clap_entry.cpp). Also runs
+# DAW would take (__APPLE__ vmSetup in bridge_core.cpp). Also runs
 # packaging/macos/install.command first, so the test exercises the
 # installed layout (bundle loaded from its .clap bundle path, runtime
 # from ~/Library/Application Support/ClapARMBridge).

@@ -79,8 +79,8 @@ build_local() {
         -o build/x86_64/test_host tests/test_host.cpp src/host/bridge_instance.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Iinclude -Isrc/host -Ivendor/clap/include \
         -o build/x86_64/test_host_clap tests/test_host_clap.cpp src/host/bridge_instance.cpp -ldl
-    "$CXX" -O2 -Wall -Wextra -std=c++17 -fPIC -shared -Iinclude -Isrc/host -Ivendor/clap/include \
-        -o build/x86_64/clap-arm64-bridge.clap src/host/clap_entry.cpp src/host/bridge_instance.cpp -ldl -lpthread
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -fPIC -shared -fvisibility=hidden -Iinclude -Isrc/host -Ivendor/clap/include \
+        -o build/x86_64/clap-arm64-bridge.clap src/host/clap_entry.cpp src/host/bridge_core.cpp src/host/bridge_instance.cpp -ldl -lpthread
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
         -o build/x86_64/clap_host_test tests/clap_host_test.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
@@ -306,10 +306,10 @@ build_windows() {
     command -v "$mx" >/dev/null || { echo "windows: $mx (MinGW) not found" >&2; exit 1; }
     mkdir -p build/windows
     echo "== windows side (MinGW cross-build) =="
-    "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ \
+    "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ -fvisibility=hidden \
         -Iinclude -Isrc/host -Ivendor/clap/include -shared \
         -o build/windows/clap-arm64-bridge.clap \
-        src/host/clap_entry.cpp src/host/bridge_instance.cpp -lws2_32
+        src/host/clap_entry.cpp src/host/bridge_core.cpp src/host/bridge_instance.cpp -lws2_32
     "$mx" -O2 -Wall -Wextra -std=c++17 -static -static-libgcc -static-libstdc++ \
         -Iinclude -Isrc/host \
         -o build/windows/win-test.exe tests/test_host.cpp src/host/bridge_instance.cpp -lws2_32
@@ -360,10 +360,10 @@ build_macos() {
         # builder paths) is gone before zig ad-hoc signs the arm64
         # slice, so the signature covers the final bytes. Stripping
         # after lipo would invalidate that signature.
-        "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 -fPIC -dynamiclib -Wl,-s \
+        "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 -fPIC -dynamiclib -fvisibility=hidden -Wl,-s \
             -Iinclude -Isrc/host -Ivendor/clap/include \
             -o "$out/front-$slice.dylib" \
-            src/host/clap_entry.cpp src/host/bridge_instance.cpp
+            src/host/clap_entry.cpp src/host/bridge_core.cpp src/host/bridge_instance.cpp
         "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 -Wl,-s \
             -Ivendor/clap/include \
             -o "$out/clap_host_test-$slice" tests/clap_host_test.cpp

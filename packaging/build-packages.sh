@@ -72,10 +72,10 @@ stage_payload() { # $1 = stage dir
 # links against that distro's glibc. $1 = image, $2 = stage dir.
 compile_frontend() {
   podman run --rm -v "$ROOT:/src:Z" -w /src "$1" \
-    g++ -O2 -std=c++17 -fPIC -shared \
+    g++ -O2 -std=c++17 -fPIC -shared -fvisibility=hidden \
       -Iinclude -Isrc/host -Ivendor/clap/include \
       -o "dist/$2/usr/lib/clap-arm64-bridge/clap-arm64-bridge.clap" \
-      src/host/clap_entry.cpp src/host/bridge_instance.cpp \
+      src/host/clap_entry.cpp src/host/bridge_core.cpp src/host/bridge_instance.cpp \
       -ldl -lpthread
 }
 
