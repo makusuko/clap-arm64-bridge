@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: LGPL-3.0-or-later
-.TH CAB-MANAGER 1 "2027-01-01" "clap-arm64-bridge 0.8.0" "User Commands"
+.TH CAB-MANAGER 1 "2027-01-01" "clap-arm64-bridge 0.8.1" "User Commands"
 .SH NAME
 cab-manager \- browse the Open MPC catalog and install aarch64/armv7 plug-ins into ~/.clap
 .SH SYNOPSIS
@@ -44,9 +44,16 @@ description column shows the catalog summary, truncated to 72 chars.
 .B info PLUGIN
 Show a plug-in and its versions.
 .TP
-.B runtime [--from DIR]
+.B runtime [--from DIR] [--if-stale]
 Install the bridges (bridge_aarch64, bridge_armv7), sysroots and CLAP
 front-end into the data dir. The armv7 pair is optional in the source.
+Installs and updates also do this automatically on first use and
+whenever the source's core components change (a package upgrade); a
+runtime whose marker names another source (manual --from) is left alone.
+--if-stale exits without copying when the runtime already matches the
+source, and never provisions or adopts a runtime without a marker (used
+by the front-end's load-time check, so the spawn is side-effect-free
+when the manager's root differs from the front-end's).
 DIR defaults to CAB_RUNTIME_SRC, /usr/lib/clap-arm64-bridge (packaged
 install) or the project build directory.
 .TP
@@ -60,9 +67,13 @@ Opt out with CAB_DESCRIBE=0 (the front-end then uses its generic
 description fallback).
 .TP
 .B update [PLUGIN...] [--beta] [--force]
-Update installed plug-ins to the newest stable build (aarch64 preferred;
-the installed arch is kept when the new version still offers it,
-otherwise the switch is announced; the uid identity is unchanged).
+With no arguments, refresh the bridge runtime when its source changed
+(a package upgrade; never provisions a runtime when nothing is
+installed), then update all installed plug-ins to the newest stable
+build (aarch64 preferred; the installed arch is kept when the new
+version still offers it, otherwise the switch is announced; the uid
+identity is unchanged). With PLUGIN arguments, updates only those;
+unknown ids are reported and leave the runtime alone.
 .TP
 .B list [--offline] [--columns LIST]
 List installed plug-ins with their source (openmpc catalog, local file, or

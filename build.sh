@@ -89,6 +89,8 @@ build_local() {
         -o build/x86_64/state_tool tests/state_tool.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
         -o build/x86_64/multi_instance_test tests/multi_instance_test.cpp -ldl
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Isrc/host \
+        -o build/x86_64/sha256_test tests/sha256_test.cpp
     "$CC" -O2 -Wall -Wextra \
         -o build/x86_64/sandbox_probe tests/sandbox_probe.c
     # The .clap looks for bridge_aarch64 next to itself by default.
@@ -207,6 +209,15 @@ EOF
     echo "== state transfer round trip (CLAP guest) =="
     CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
         ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
+    echo "== SHA-256 self-test (front-end staleness check) =="
+    ./build/x86_64/sha256_test
+    [ "$(./build/x86_64/sha256_test build/aarch64/bridge_aarch64)" = \
+      "$(sha256sum build/aarch64/bridge_aarch64 | cut -d' ' -f1)" ] \
+        || { echo "FAIL: sha256 file hash differs from sha256sum" >&2; exit 1; }
+    if [ "$(uname -s)" = "Linux" ]; then
+        echo "== load-time runtime staleness check =="
+        tests/runtime-autorefresh-test.sh
+    fi
     if [ -x build/armv7/bridge_armv7 ] && command -v "$QEMU_ARM" >/dev/null; then
         echo "== armv7 bridge end-to-end test (qemu-arm) =="
         ./build/x86_64/test_host "$QEMU_ARM" "$SYSROOT_ARM" "$PWD/build/armv7/bridge_armv7" \

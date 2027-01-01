@@ -160,6 +160,7 @@ def platform_layout(platform, root=None, env=None):
 
 class Paths:
     def __init__(self, root=None):
+        self.root = root
         if os.name == "nt":
             self.platform = "nt"
         elif sys.platform == "darwin":
@@ -728,7 +729,10 @@ def default_runtime_src(platform=None):
             platform = "posix"
     env = os.environ.get("CAB_RUNTIME_SRC")
     if env:
-        return Path(env)
+        # Resolved: the marker records this path and the front-end passes
+        # it back as --from, so symlinked homes (/home -> /var/home) must
+        # compare equal on both sides.
+        return Path(env).resolve()
     if platform == "nt" or platform == "mac":
         # Windows/macOS runtime: a 'runtime' folder next to the cab-manager
         # script/zipapp holding qemu-system-aarch64(.exe), vmlinuz,
@@ -911,52 +915,250 @@ def install_runtime(paths, src):
             if lexists(staged):
                 remove_path(staged)
     drop_backups(committed)
+    # The marker records the hash of the runtime AS INSTALLED (not the
+    # source's): a source that changed mid-copy then reads as stale on
+    # the next check instead of pinning a mixed runtime forever.
+    digest = runtime_core_hash(paths.runtime_dir, paths.platform)
+    if digest:
+        _write_runtime_marker(paths, src, digest)
     info("runtime ready")
 
 
 def cmd_runtime(paths, args):
     src = Path(args.runtime_src).resolve() if args.runtime_src else default_runtime_src(paths.platform)
     if not src:
+        if getattr(args, "if_stale", False):
+            info("runtime is up to date")
+            return
         fail("runtime source not found; pass --from <dir> with the bridge, "
              "sysroot and front-end (project build dir or packaged "
              "/usr/lib/clap-arm64-bridge)")
     with root_lock(paths):
+        if getattr(args, "if_stale", False):
+            # Spawned by the front-end's load-time check (once per plug-in
+            # module): refresh only a runtime that already carries this
+            # source's marker. Never provision a new runtime, never adopt
+            # a legacy one, never touch a runtime whose marker names
+            # another source: the spawn must be side-effect-free when the
+            # manager's root differs from the front-end's (a DAW with a
+            # different XDG_DATA_HOME). Concurrent spawns serialize on the
+            # root lock; the first refresh makes the rest no-ops.
+            if not _read_runtime_marker(paths) or not _runtime_stale(paths, src):
+                info("runtime is up to date")
+                return
         install_runtime(paths, src)
 
 
-def ensure_runtime(paths, arch="aarch64"):
-    """Provision the per-user runtime automatically on first use, from the
-    packaged location (/usr/lib/clap-arm64-bridge), a prefix/tarball
-    install, or a project build dir. `arch` is the guest arch the
-    caller needs ("aarch64" or "armv7"); the armv7 components are
-    optional in the source, so a missing pair fails with a clear
-    message instead of a broken front-end later."""
+RUNTIME_MARKER = ".runtime-source"
+
+
+def runtime_core_hash(root, platform):
+    """sha256 over a runtime's core components (the files whose change
+    means a new runtime: bridges, front-end, guest image), fed as
+    '<name>\\0<content>' per file. Detects both source layouts (project
+    build dir and flat packaged runtime); the installed runtime is
+    always flat. Sysroots are deliberately excluded: they are copied
+    with ignore rules, so their trees need not match byte for byte.
+    Returns None when root is not a runtime source (a required file
+    missing or unreadable)."""
+    if platform == "nt":
+        files = [(n, root / n) for n in
+                 ("qemu-system-aarch64.exe", "vmlinuz",
+                  "initramfs.cpio.gz", "clap-arm64-bridge.clap")]
+        required = {n for n, _ in files}
+    elif platform == "mac":
+        files = [("vmlinuz", root / "vmlinuz"),
+                 ("initramfs.cpio.gz", root / "initramfs.cpio.gz"),
+                 ("clap-arm64-bridge.clap",
+                  root / "clap-arm64-bridge.clap" / "Contents" / "MacOS" /
+                  "clap-arm64-bridge")]
+        required = {n for n, _ in files}
+    elif (root / "aarch64" / "bridge_aarch64").exists():
+        files = [("bridge_aarch64", root / "aarch64" / "bridge_aarch64"),
+                 ("clap-arm64-bridge.clap",
+                  root / "x86_64" / "clap-arm64-bridge.clap")]
+        required = {"bridge_aarch64", "clap-arm64-bridge.clap"}
+        arm = root / "armv7" / "bridge_armv7"
+        if arm.exists():
+            files.append(("bridge_armv7", arm))
+    else:
+        files = [("bridge_aarch64", root / "bridge_aarch64"),
+                 ("clap-arm64-bridge.clap", root / "clap-arm64-bridge.clap")]
+        required = {"bridge_aarch64", "clap-arm64-bridge.clap"}
+        arm = root / "bridge_armv7"
+        if arm.exists():
+            files.append(("bridge_armv7", arm))
+    h = hashlib.sha256()
+    seen = set()
+    for name, p in files:
+        # Read fully before feeding: an unreadable required file means
+        # "not a runtime source" (None), an unreadable optional one is
+        # skipped, and a file that fails mid-read must not leave a
+        # half-fed hash behind (the C++ front-end reads the same way).
+        data = None
+        try:
+            if p.is_file():
+                with open(p, "rb") as f:
+                    data = f.read()
+        except OSError:
+            data = None
+        if data is None:
+            if name in required:
+                return None
+            continue
+        h.update(name.encode() + b"\0")
+        h.update(data)
+        seen.add(name)
+    return h.hexdigest() if required <= seen else None
+
+
+def _write_runtime_marker(paths, src, digest):
+    """Conf-style marker (cab-manager and the CLAP front-end's
+    load-time staleness check both parse it like a config file):
+    the source dir, the --root value, the cab-manager invocation to
+    use for a refresh, and the core component hash. Written
+    atomically (temp file + rename) so a reading front-end never
+    sees a partial marker."""
+    manager = ""
+    manager_arg = ""
+    try:
+        argv0 = Path(sys.argv[0]).resolve()
+        script = Path(__file__).resolve()
+        if argv0 == script:
+            # python3 tools/cab_manager.py: exec via the interpreter.
+            manager = sys.executable
+            manager_arg = str(script)
+        elif argv0.is_file() and os.access(str(argv0), os.X_OK):
+            # Zipapp or installed executable.
+            manager = str(argv0)
+    except OSError:
+        pass
+    root = ""
+    if paths.root:
+        try:
+            root = str(Path(paths.root).resolve())
+        except OSError:
+            root = str(paths.root)
+    lines = [
+        "# written by cab-manager install_runtime; do not edit",
+        f"source = {src}",
+        f"root = {root}",
+        f"manager = {manager}",
+        f"manager_arg = {manager_arg}",
+        f"hash = {digest}",
+    ]
+    marker = paths.runtime_dir / RUNTIME_MARKER
+    tmp = paths.runtime_dir / (RUNTIME_MARKER + ".tmp")
+    try:
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(str(tmp), str(marker))
+    except OSError as e:
+        info(f"warning: cannot write {marker}: {e}")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _read_runtime_marker(paths):
+    """The marker fields that are present (missing file/keys -> {})."""
+    marker = paths.runtime_dir / RUNTIME_MARKER
+    out = {}
+    for key in ("source", "root", "manager", "manager_arg", "hash"):
+        v = conf_value(marker, key)
+        if v:
+            out[key] = v
+    return out
+
+
+def _marker_source(marker):
+    """The marker's source dir as a resolved Path, or None when
+    absent/unresolvable."""
+    try:
+        return Path(marker.get("source", "")).resolve()
+    except OSError:
+        return None
+
+
+def _runtime_stale(paths, src):
+    """True when the installed runtime's core components differ from the
+    current source (a package upgrade or a rebuilt project dir), so
+    ensure_runtime refreshes the runtime and the installed front-ends.
+    A marker naming a different source path means the runtime was
+    installed manually (--from / CAB_RUNTIME_SRC): leave it alone."""
+    m = _read_runtime_marker(paths)
+    if m:
+        if _marker_source(m) != src:
+            return False
+        want = runtime_core_hash(src, paths.platform)
+        if want is None:
+            return False
+        if m.get("hash") != want:
+            return True
+        # The marker records the hash of the runtime as installed; a
+        # runtime that diverges from it (a source that changed mid-copy,
+        # a partial or failed copy) is stale even when the source is
+        # unchanged. Matches the front-end's hash == rtHash check.
+        return runtime_core_hash(paths.runtime_dir, paths.platform) != m.get("hash")
+    # Legacy runtime (installed before the marker existed): compare the
+    # installed core files directly, so an up-to-date runtime is adopted
+    # (marker written) instead of needlessly recopied.
+    want = runtime_core_hash(src, paths.platform)
+    if want is None:
+        return False
+    if runtime_core_hash(paths.runtime_dir, paths.platform) == want:
+        _write_runtime_marker(paths, src, want)
+        return False
+    info(f"runtime at {paths.runtime_dir} has no source marker and differs "
+         f"from {src}; refreshing (to pin a manual source, run "
+         f"'cab-manager runtime --from <dir>')")
+    return True
+
+
+def runtime_present(paths, arch="aarch64"):
+    """True when the per-user runtime holds the components `arch` needs."""
     if paths.is_windows:
-        have = all((paths.runtime_dir / n).exists() for n in
+        return all((paths.runtime_dir / n).exists() for n in
                    ("qemu-system-aarch64.exe", "vmlinuz",
                     "initramfs.cpio.gz", "clap-arm64-bridge.clap"))
-    elif paths.is_mac:
-        have = all(p.exists() for p in (
+    if paths.is_mac:
+        return all(p.exists() for p in (
             paths.runtime_dir / "vmlinuz",
             paths.runtime_dir / "initramfs.cpio.gz",
             paths.runtime_dir / "clap-arm64-bridge.clap" / "Contents" / "MacOS" / "clap-arm64-bridge"))
+    need = [paths.runtime_dir / "clap-arm64-bridge.clap"]
+    if arch == "armv7":
+        need += [paths.runtime_dir / "bridge_armv7",
+                 paths.runtime_dir / "sysroot-armhf" / "lib" / "ld-linux-armhf.so.3"]
     else:
-        need = [paths.runtime_dir / "clap-arm64-bridge.clap"]
-        if arch == "armv7":
-            need += [paths.runtime_dir / "bridge_armv7",
-                     paths.runtime_dir / "sysroot-armhf" / "lib" / "ld-linux-armhf.so.3"]
-        else:
-            need += [paths.runtime_dir / "bridge_aarch64",
-                     paths.runtime_dir / "sysroot" / "lib" / "ld-linux-aarch64.so.1"]
-        have = all(p.exists() for p in need)
-    if have:
-        return
+        need += [paths.runtime_dir / "bridge_aarch64",
+                 paths.runtime_dir / "sysroot" / "lib" / "ld-linux-aarch64.so.1"]
+    return all(p.exists() for p in need)
+
+
+def ensure_runtime(paths, arch="aarch64"):
+    """Provision the per-user runtime automatically on first use, and
+    refresh it when the source changes (a package upgrade or a rebuilt
+    project dir): a hash mismatch reinstalls the runtime and all
+    installed front-ends in one transaction. `arch` is the guest arch
+    the caller needs ("aarch64" or "armv7"); the armv7 components are
+    optional in the source, so a missing pair fails with a clear
+    message instead of a broken front-end later. A runtime whose marker
+    names a different source is left alone; a legacy runtime without a
+    marker is adopted when it matches the source, else refreshed once
+    with an announcement."""
+    have = runtime_present(paths, arch)
     src = default_runtime_src(paths.platform)
-    if not src:
-        fail("bridge runtime not found; install the clap-arm64-bridge package "
-             "(RPM/DEB/tarball, Windows zip, macOS DMG) or run: "
-             "cab-manager runtime --from <dir>")
-    info(f"first use: installing the bridge runtime from {src} into {paths.runtime_dir}")
+    if have:
+        if not src or not _runtime_stale(paths, src):
+            return
+        info(f"runtime update: refreshing from {src}")
+    else:
+        if not src:
+            fail("bridge runtime not found; install the clap-arm64-bridge package "
+                 "(RPM/DEB/tarball, Windows zip, macOS DMG) or run: "
+                 "cab-manager runtime --from <dir>")
+        info(f"first use: installing the bridge runtime from {src} into {paths.runtime_dir}")
     install_runtime(paths, src)
     if not paths.is_windows and not paths.is_mac and arch == "armv7" \
             and not (paths.runtime_dir / "bridge_armv7").exists():
@@ -1304,15 +1506,30 @@ def cmd_update(paths, catalog, args):
     with root_lock(paths):
         reg = paths.load_registry()
         ids = args.plugins or sorted(reg["plugins"])
-        if not ids:
-            info("nothing installed")
+        known = []
+        for pid in ids:
+            if pid in reg["plugins"]:
+                known.append(pid)
+            else:
+                info(f"{pid}: not installed")
+        if not known:
+            # Refresh a stale runtime (a package upgrade) when updating
+            # everything, but never provision one here: no installed
+            # plug-in needs it, and a missing source must not fail the
+            # command. Explicit plug-in arguments that are not installed
+            # leave the runtime alone.
+            if not args.plugins:
+                src = default_runtime_src(paths.platform)
+                if src and runtime_present(paths) and _runtime_stale(paths, src):
+                    info(f"runtime update: refreshing from {src}")
+                    install_runtime(paths, src)
+                info("nothing installed")
             return
+        # The runtime refreshes first (a package upgrade changes the
+        # source hash).
         ensure_runtime(paths)
         selected = {}
-        for pid in ids:
-            if pid not in reg["plugins"]:
-                info(f"{pid}: not installed")
-                continue
+        for pid in known:
             plugin = find_plugin(catalog, pid)
             allow_armv7 = not (paths.is_windows or paths.is_mac)
             version = pick_version(plugin, None, args.beta, allow_armv7)
@@ -1717,6 +1934,9 @@ def main(argv=None):
     sp.add_argument("--from", "--runtime-src", dest="runtime_src", default=argparse.SUPPRESS,
                     help="runtime source dir (project build dir or packaged /usr/lib/clap-arm64-bridge; "
                          "default: auto-detect)")
+    sp.add_argument("--if-stale", action="store_true",
+                    help="exit without copying when the runtime already matches the source "
+                         "(used by the front-end's load-time check)")
 
     sp = sub.add_parser("install", help="download and install plug-ins into ~/.clap",
                         formatter_class=fmt,
@@ -1734,10 +1954,13 @@ def main(argv=None):
     sp.add_argument("--beta", action="store_true", help="allow beta-channel builds")
     sp.add_argument("--force", action="store_true", help="reinstall even when already installed")
 
-    sp = sub.add_parser("update", help="update installed plug-ins to the newest build",
+    sp = sub.add_parser("update", help="update the runtime and all plug-ins",
                         formatter_class=fmt,
-                        description="Update installed plug-ins to the newest stable "
-                                    "build (or beta with --beta). With no arguments, updates all.",
+                        description="With no arguments: refresh the bridge runtime when its "
+                                    "source changed (a package upgrade; never provisions a "
+                                    "runtime when nothing is installed) and update all "
+                                    "installed plug-ins to the newest stable build (or beta "
+                                    "with --beta). With plug-in arguments, updates only those.",
                         epilog="examples:\n"
                                "  cab-manager update\n"
                                "  cab-manager update tr-6w6 --force")

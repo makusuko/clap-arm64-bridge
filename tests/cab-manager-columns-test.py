@@ -148,10 +148,10 @@ def run(root):
 
     # Description column: summary shown, truncated to the column width.
     r = run_cli(root, "--catalog", uri, "search", "--columns", "id,description")
-    line = [l for l in r.stdout.splitlines() if l.startswith("colplug")][0]
-    desc = line[len("colplug"):].strip()
+    rows = [l for l in r.stdout.splitlines() if l.startswith("colplug")]
+    check(rows, "description search row present")
+    desc = rows[0][len("colplug"):].strip() if rows else ""
     check(desc == summary[:72], "description column shows the truncated summary")
-    check(len(desc) <= 72, "description column capped at 72 chars")
 
     # Unknown column names fail, listing the valid ones.
     r = run_cli(root, "--catalog", uri, "search", "--columns", "id,bogus")
@@ -175,7 +175,21 @@ def run(root):
     header = header_of(r)
     check("UID/CLAP-ID" in header and "SOURCE" in header and "ARCH" not in header,
           "default list columns unchanged (no arch)")
-    check("openmpc" not in r.stdout, "offline list has no source inference")
+
+    # Source inference: strip the recorded source key (legacy registry
+    # entry), then online list infers "openmpc" from catalog membership
+    # while --offline must not consult the catalog and shows "?".
+    reg_path = root / ".local" / "share" / "clap-arm64-bridge" / "installed.json"
+    reg = json.loads(reg_path.read_text())
+    del reg["plugins"]["colplug"]["source"]
+    reg_path.write_text(json.dumps(reg))
+    r = run_cli(root, "--catalog", uri, "list")
+    row = [l for l in r.stdout.splitlines() if l.startswith("colplug")]
+    check(row and "openmpc" in row[0], "online list infers openmpc for a legacy entry")
+    r = run_cli(root, "--catalog", uri, "list", "--offline")
+    row = [l for l in r.stdout.splitlines() if l.startswith("colplug")]
+    check(row and "?" in row[0] and "openmpc" not in row[0],
+          "offline list shows ? (no catalog inference)")
 
     r = run_cli(root, "--catalog", uri, "list", "--offline",
                 "--columns", "id,arch,description")

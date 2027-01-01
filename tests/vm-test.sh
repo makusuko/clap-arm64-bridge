@@ -55,7 +55,7 @@ elif printf '%s\n' "$ACCELS" | grep -qx kvm; then
 fi
 
 WORK=$(mktemp -d /tmp/cab-vm.XXXXXX)
-trap 'kill "$WAKE_HOLDER" 2>/dev/null; rm -rf "$WORK"' EXIT
+trap '[ -n "${WAKE_HOLDER:-}" ] && kill "$WAKE_HOLDER" 2>/dev/null; rm -rf "$WORK"' EXIT
 SHM="$WORK/shm.bin"
 truncate -s "$SIZE" "$SHM"
 

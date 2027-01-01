@@ -91,12 +91,12 @@ public:
                    uint16_t wakePort = 0, uint16_t readyPort = 0,
                    const std::string& sandboxDir = "");
     /* Serial wake (polling transports): the VM's virtconsole chardev
-     * is a UDP socket on localhost — qemu binds wakePort (localport)
+     * is a UDP socket on localhost; qemu binds wakePort (localport)
      * and connects to readyPort (remote), so it only accepts datagrams
      * from 127.0.0.1:readyPort. The constructor binds its wake socket
      * to readyPort and sends one-byte datagrams to wakePort after every
-     * request publish — and every ~10 ms while spinning on the reply
-     * word — so the guest blocks on a tty read instead of spinning.
+     * request publish, and every ~10 ms while spinning on the reply
+     * word, so the guest blocks on a tty read instead of spinning.
      * Both ports must be in the launch command
      * (-chardev udp,...,port=readyPort,...,localport=wakePort) and the
      * wake tty passed to the guest bridge; both 0 disables the wake
@@ -110,7 +110,7 @@ public:
 
     bool isOpen() const;
     /* True when the bridge process was observed dead during a command
-     * or wait (e.g. qemu exited at launch — a chardev bind race with a
+     * or wait (e.g. qemu exited at launch: a chardev bind race with a
      * concurrent launch). Timeouts we enforce ourselves do not set it.
      * Lets callers retry a launch with fresh wake ports. */
     bool guestDied() const;

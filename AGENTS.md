@@ -319,7 +319,36 @@ shared memory between them. See README.md for the architecture.
   Installs stage into a temp dir and swap, so a failed reinstall keeps the
   previous files. A parent's `--version` never propagates to dependencies.
   Installs auto-provision the per-user runtime on first use (from
-  /usr/lib/clap-arm64-bridge, a prefix install, or a project build dir).
+  /usr/lib/clap-arm64-bridge, a prefix install, or a project build dir)
+  and auto-refresh it when the source's core components (bridges,
+  front-end, guest image; sysroots excluded) hash differently: the
+  runtime keeps a .runtime-source marker (conf-style: source, root,
+  manager, manager_arg, hash = sha256 of the core components AS
+  INSTALLED, so a source that changed mid-copy reads as stale on the
+  next check), and a mismatch reinstalls runtime + all front-ends in
+  one transaction. A marker naming another source (manual --from) is
+  left alone; legacy runtimes without a marker are adopted by direct
+  hash comparison, else refreshed once with an announcement.
+  `cab-manager update` with no arguments refreshes a stale runtime even
+  with no plug-ins installed (never provisions one there); with plug-in
+  arguments it updates only those. `runtime --if-stale` (the front-end's
+  spawn) refreshes only a runtime that already carries this source's
+  marker: never provisions, never adopts a legacy runtime, never touches
+  another source's runtime. The Linux front-end (clap_entry.cpp,
+  checkRuntimeFreshness) repeats the hash comparison once per plug-in
+  module at init (each wrapper is its own dlopen'ed module) and, when
+  stale, spawns `cab-manager [--root R] runtime --if-stale --from
+  <source>` double-forked (argv built pre-fork; the grandchild setsid's,
+  redirects stdio to /dev/null, close_ranges inherited fds, execv's an
+  absolute path: async-signal-safe only; the transaction stays in
+  python; concurrent spawns serialize on the root lock). The marker is
+  trusted only when owned by the euid and not group/other-writable;
+  manager must be an absolute executable (manager_arg: the script when
+  the marker was written by `python3 tools/cab_manager.py`).
+  src/host/sha256.h must match cab_manager.runtime_core_hash (both read
+  a file fully before feeding it), verified by
+  tests/runtime-autorefresh-test.sh (incl. an end-to-end case running
+  the real cab-manager through the spawn).
   Windows layout (`platform_layout("nt")`): wrappers into
   `%LOCALAPPDATA%\Programs\Common\CLAP`, everything else under
   `%LOCALAPPDATA%\ClapARMBridge` (runtime\, plugins\, cache\,

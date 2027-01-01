@@ -1,5 +1,5 @@
 Name:           clap-arm64-bridge
-Version:        0.8.0
+Version:        0.8.1
 Release:        1%{?dist}
 Summary:        Run aarch64 and armv7 VST2/CLAP plug-ins on x86_64 Linux hosts (qemu-user bridge)
 License:        LGPLv3+
@@ -47,6 +47,11 @@ cp -a /src/dist/stage-rpm/. %{buildroot}/
 /usr/share/doc/clap-arm64-bridge/
 
 %changelog
+* Fri Jan 01 2027 makusuko <30700548+makusuko@users.noreply.github.com> - 0.8.1-1
+- 0.8.1: cab-manager refreshes a stale runtime automatically (source hash
+  marker; update with no arguments refreshes even with no plug-ins
+  installed, without provisioning one); the Linux front-end checks runtime
+  freshness at load and spawns cab-manager runtime --if-stale when stale
 * Fri Jan 01 2027 makusuko <30700548+makusuko@users.noreply.github.com> - 0.8.0-1
 - 0.8.0: bridge armv7 (32-bit armhf) VST2 plug-ins on Linux via qemu-arm;
   cab-manager installs armv7 catalog assets when no aarch64 build exists,

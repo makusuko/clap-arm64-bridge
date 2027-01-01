@@ -140,7 +140,7 @@ LAUNCH="$LAUNCH -virtfs local,path=$(Z "$WORK/plugdir"),mount_tag=plugins,securi
 # nothing else can take them in between; qemu connects to READY_PORT
 # (remote) and only accepts wake datagrams from that peer, which
 # win-test.exe (Winsock under Wine) binds. The WAKE_PORT window stays
-# open during the Wine/launcher startup chain (seconds) — a lost race
+# open during the Wine/launcher startup chain (seconds); a lost race
 # fails loudly (qemu bind error) and a rerun passes.
 python3 - "$WORK/wake_ports" <<'EOF' &
 import socket, sys, time

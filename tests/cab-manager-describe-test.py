@@ -49,9 +49,18 @@ def run_cli(root, work, *args, extra_env=None):
                           universal_newlines=True, env=env)
 
 
+_case_seq = [0]
+
+
 def make_case(work, canned, clap=True, clap_id="com.example.a", name="Test Plug"):
     """Fake runtime source, fake qemu echoing canned output, release zip
-    and catalog for one install case. Returns (root, catalog_uri, marker)."""
+    and catalog for one install case. Returns (root, catalog_uri, marker).
+    Each case gets its own payload dir, zip and catalog: reusing one
+    payload dir would zip up the previous case's payload alongside the
+    new one (harmless only while find_so/find_clap select by manifest
+    name)."""
+    _case_seq[0] += 1
+    case_dir = work / f"case{_case_seq[0]}"
     root = Path(tempfile.mkdtemp(prefix="cab-describe-test-"))
     bin_dir = work / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -69,7 +78,7 @@ def make_case(work, canned, clap=True, clap_id="com.example.a", name="Test Plug"
     (rt_src / "clap-arm64-bridge.clap").write_bytes(b"\x7fELF fake front-end")
     (rt_src / "sysroot").mkdir(exist_ok=True)
 
-    payload_dir = work / "ziproot" / "TestPlug"
+    payload_dir = case_dir / "ziproot" / "TestPlug"
     payload_dir.mkdir(parents=True, exist_ok=True)
     manifest = {"clap_id": clap_id} if clap else {"uid": "1234abcd"}
     if clap:
@@ -82,7 +91,7 @@ def make_case(work, canned, clap=True, clap_id="com.example.a", name="Test Plug"
         manifest["folder"] = "TestPlug"
         asset_key, payload_name = "aarch64", "testplug.so"
     (payload_dir / "mpc-plugin.json").write_text(json.dumps(manifest))
-    zip_path = work / "testplug.zip"
+    zip_path = case_dir / "testplug.zip"
     with zipfile.ZipFile(zip_path, "w") as z:
         for f in sorted(payload_dir.rglob("*")):
             if f.is_file():
@@ -94,7 +103,7 @@ def make_case(work, canned, clap=True, clap_id="com.example.a", name="Test Plug"
         version["clap_id"] = clap_id
     catalog = {"plugins": [{"id": "testplug", "name": name, "kind": "instrument",
                             "versions": [version]}]}
-    catalog_path = work / "catalog.json"
+    catalog_path = case_dir / "catalog.json"
     catalog_path.write_text(json.dumps(catalog))
     return root, catalog_path.as_uri(), marker, rt_src
 

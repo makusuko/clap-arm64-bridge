@@ -54,7 +54,7 @@ RAM_BYTES=$((RAM_MB * 1024 * 1024))
 RAM_BASE=0x40000000                   # qemu virt machine RAM base
 
 WORK=$(mktemp -d /tmp/cab-ram.XXXXXX)
-trap 'kill "$WAKE_HOLDER" 2>/dev/null; rm -rf "$WORK"' EXIT
+trap '[ -n "${WAKE_HOLDER:-}" ] && kill "$WAKE_HOLDER" 2>/dev/null; rm -rf "$WORK"' EXIT
 SHM="$WORK/guestram.bin"
 truncate -s "$RAM_BYTES" "$SHM"
 

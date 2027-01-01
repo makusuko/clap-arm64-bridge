@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 DIST=$ROOT/dist
-VERSION=0.8.0
+VERSION=0.8.1
 TARGET=${1:-all}
 
 need() { command -v "$1" >/dev/null || { echo "error: '$1' not found" >&2; exit 1; }; }

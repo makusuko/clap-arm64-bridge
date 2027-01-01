@@ -7,6 +7,9 @@
 # forced-mac Paths object (the host runs Linux, so the real Paths would
 # be posix). Nothing touches the real home directory -- everything
 # happens under a temp root. Run: python3 tests/cab-manager-mac-test.py
+import contextlib
+import io
+import os
 import shutil
 import sys
 import tempfile
@@ -86,9 +89,23 @@ def run(root):
     check("uid = 54365736" in text, "mac config file carries the uid")
     check("qemu = qemu-aarch64" not in text, "mac config file leaves qemu-user keys empty")
 
-    # ensure_runtime must see the provisioned runtime as complete.
-    cm.ensure_runtime(p)
-    check(True, "mac ensure_runtime accepts the provisioned runtime")
+    # ensure_runtime must see the provisioned runtime as complete: with
+    # CAB_RUNTIME_SRC pinned to the same source, the marker hash matches
+    # and it returns without copying anything (a missing component would
+    # fail or provision from a source).
+    os.environ["CAB_RUNTIME_SRC"] = str(src)
+    try:
+        before = sorted(x.name for x in p.runtime_dir.iterdir())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cm.ensure_runtime(p)
+        out = buf.getvalue()
+        after = sorted(x.name for x in p.runtime_dir.iterdir())
+    finally:
+        del os.environ["CAB_RUNTIME_SRC"]
+    check(before == after, "mac ensure_runtime accepts the provisioned runtime (no copy)")
+    check("runtime update" not in out and "first use" not in out,
+          "mac ensure_runtime does not flag the fresh runtime as stale")
 
 
 if __name__ == "__main__":

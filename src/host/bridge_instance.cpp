@@ -118,15 +118,15 @@ enum {
 /* Builds the write-confinement ruleset for the qemu-user child in the
  * PARENT (before fork): the fork child of a possibly multithreaded DAW
  * then only needs two raw syscalls (prctl + restrict_self, both
- * async-signal-safe) between fork and exec — no malloc, stdio or getenv
+ * async-signal-safe) between fork and exec: no malloc, stdio or getenv
  * in the child. The ruleset fd alone confers nothing; only
  * restrict_self in the child activates it. Returns the ruleset fd
  * (CLOEXEC: used pre-exec only, never leaks into qemu), or -1 when the
- * sandbox is off (disabled, unsupported kernel, or setup failure — each
+ * sandbox is off (disabled, unsupported kernel, or setup failure; each
  * with a warning; the bridge must keep working unconfined rather than
  * fail to launch). dir is the plug-in's payload directory; extraFile
  * (the polling transport's shared file, which the guest opens itself)
- * gets its own rule with file-only rights — a rule on a regular file is
+ * gets its own rule with file-only rights: a rule on a regular file is
  * accepted when it grants only file rights (verified: directory rights
  * in the mask make add_rule fail with EINVAL). /dev/null gets a
  * best-effort WRITE_FILE rule so plug-ins using popen/system with

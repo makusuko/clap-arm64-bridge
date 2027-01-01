@@ -62,8 +62,10 @@ def fake_aarch64_elf(path, entry_symbol):
 
 def run_cli(root, *args):
     cmd = [sys.executable, str(MANAGER), "--root", str(root)] + list(args)
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    return r
+    # python 3.6 compatible (no capture_output/text kwargs), like the
+    # sibling tests that also run on EL8.
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True)
 
 
 def main():
@@ -149,7 +151,7 @@ def run(root):
         check("plugin = " in text and text.split("plugin = ")[1].splitlines()[0].endswith("testclap.clap"),
               "config file plugin key points at the .clap payload")
     clap_dest = Path(entry.get("clap", ""))
-    check(clap_dest.exists(), "wrapper .clap installed")
+    check(bool(entry.get("clap")) and clap_dest.exists(), "wrapper .clap installed")
     payload = Path(entry.get("so", ""))
     check(payload.exists() and payload.name == "testclap.clap", "payload .clap installed")
 

@@ -292,7 +292,7 @@ with qemu-user.
   instances alive. Linux qemu-user transport; the front-end's system-VM
   path exists only on Windows/macOS, so VM numbers need those platforms.
 - `tests/sandbox-test.sh` (also run by `./build.sh test`): proves the
-  write confinement end to end — a probe binary exec'd as the bridge
+  write confinement end to end: a probe binary exec'd as the bridge
   child attempts writes inside and outside the confined tree and reports
   what the kernel denied; skips on kernels without Landlock.
 - `./build.sh wintest GUEST_IMAGE_DIR`: the same suite through the **Win32
@@ -417,7 +417,7 @@ catalog and yabridgectl-style install/update:
 ./build/cab-manager search 606 --columns id,name,description
 ./build/cab-manager info tr-6w6                # versions, payload availability
 ./build/cab-manager install tr-6w6             # download + install into ~/.clap
-./build/cab-manager update                     # bring everything up to date
+./build/cab-manager update                     # runtime (if stale) + all plug-ins
 ./build/cab-manager list                       # installed + source + updates
 ./build/cab-manager list --columns id,arch,description
 ./build/cab-manager remove tr-6w6
@@ -442,9 +442,29 @@ On the first `install`/`update`, the runtime (both bridges, both sysroots,
 front-end) is copied **automatically** into
 `~/.local/share/clap-arm64-bridge`, from the packaged location
 `/usr/lib/clap-arm64-bridge` (RPM/DEB), a prefix/tarball install, or the
-project build dir. `cab-manager runtime` re-runs this manually, e.g. after
-upgrading the package (it also refreshes installed front-ends, whose
-protocol may have changed).
+project build dir. The runtime records a hash of its core components as
+installed (bridges, front-end, guest image; sysroots excluded) in a
+`.runtime-source` marker; when the source changes (a package upgrade or a
+rebuilt project dir), the next `install`/`update` **refreshes the runtime
+and all installed front-ends automatically** in one transaction. A runtime
+whose marker names another source (`cab-manager runtime --from ...`) is
+left alone; a pre-0.8.1 runtime without a marker is adopted when it matches
+the source, otherwise refreshed once with an announcement. `cab-manager
+update` with no arguments refreshes a stale runtime even when no plug-ins
+are installed (it never provisions one there); with plug-in arguments it
+updates only those. `cab-manager runtime` re-runs the copy manually at any
+time. The Linux front-end also checks freshness itself once per plug-in
+module at load (same hash comparison against the marker) and spawns
+`cab-manager [--root R] runtime --if-stale --from <source>` when stale, so
+a DAW session picks up a package upgrade without any manual command;
+concurrent spawns serialize on the manager's root lock and only the first
+copies. `--if-stale` never provisions or adopts a runtime without a marker,
+so the spawn is side-effect-free when the manager's root differs from the
+front-end's. A mid-session refresh takes full effect after a DAW restart
+(the protocol magic check fails cleanly if a refresh lands between
+front-end and bridge versions). On Windows/macOS the hash covers the core
+files only (a qemu DLL or binary update alone is not detected; run
+`cab-manager runtime` after upgrading qemu).
 
 How an install works: the manager reads the catalog
 (`https://open-mpc.github.io/catalog.json`), picks the newest stable version

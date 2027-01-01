@@ -214,7 +214,7 @@ def run(root):
     check("qemu = qemu-arm" in text, "config qemu-arm")
     check("bridge_armv7" in text, "config bridge_armv7")
     check("sysroot-armhf" in text, "config sysroot-armhf")
-    check(Path(e.get("clap", "")).exists(), "wrapper .clap installed")
+    check(bool(e.get("clap")) and Path(e["clap"]).exists(), "wrapper .clap installed")
 
     # Dual-arch plug-in prefers aarch64.
     r = run_cli(root, "--catalog", uri, "install", "dual")

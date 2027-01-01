@@ -19,7 +19,13 @@
  *   CAB_BRIDGE   bridge executable (default: bridge_aarch64 next to this
  *                .clap, bridge_armv7 for armv7)
  *   CAB_ARCH     guest arch: aarch64 or armv7; when unset, the plug-in's
- *                ELF header decides (aarch64 when undetectable) */
+ *                ELF header decides (aarch64 when undetectable)
+ *
+ * Linux only: at module init the front-end also checks the per-user
+ * runtime's freshness against the .runtime-source marker cab-manager
+ * writes and spawns `cab-manager [--root R] runtime --if-stale
+ * --from <source>` when stale (see checkRuntimeFreshness), so a package
+ * upgrade reaches running DAW sessions without a manual command. */
 #include <clap/clap.h>
 #include <clap/ext/audio-ports.h>
 #include <clap/ext/latency.h>
@@ -35,6 +41,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -52,6 +59,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <filesystem>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include "sha256.h"
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+#endif
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -64,7 +80,7 @@
 
 /* Bump with every release; keep in sync with the host version string in
  * src/bridge/bridge_clap.c and packaging/build-packages.sh VERSION. */
-#define BRIDGE_VERSION "0.8.0"
+#define BRIDGE_VERSION "0.8.1"
 
 namespace {
 
@@ -327,6 +343,197 @@ static void traceEvent(const char* event, const std::string& detail = "")
     close(fd);
 }
 
+#ifdef __linux__
+static std::string pathDir(const std::string& p);  /* defined below */
+
+/* ---- load-time runtime staleness check (Linux qemu-user transport) ----
+ * cab-manager refreshes the per-user runtime when its source changes (a
+ * package upgrade); this check lets a DAW session pick that up without a
+ * manual command. Once per plug-in module at init (each installed wrapper
+ * is its own dlopen'ed module, so a DAW with N bridged plug-ins runs the
+ * check N times; concurrent refreshes serialize on cab-manager's root
+ * lock and only the first copies): compare the core component hash of
+ * the installed runtime and of the marker's source against the hash the
+ * marker recorded (same construction as cab_manager.runtime_core_hash).
+ * When they differ, spawn `cab-manager [--root R] runtime --if-stale
+ * --from <source>` double-forked and never waited on: the copy
+ * transaction, locking and rollback live in cab-manager. Every failure
+ * (no marker, unreadable source, exec failure) keeps the previous
+ * behavior: the plug-in runs with the installed runtime.
+ * Windows/macOS are excluded (VM-image runtimes, refreshed by
+ * cab-manager commands only). */
+
+static bool hashNamedFile(cab_sha256::Ctx& ctx, const std::string& name,
+                          const std::string& path)
+{
+    /* Read fully before feeding: a file that fails mid-read must not
+     * leave a half-fed hash behind (cab_manager.runtime_core_hash reads
+     * the same way, so both implementations agree even on errors). */
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return false;
+    std::string data((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    if (in.bad())
+        return false;
+    std::string header = name;
+    header.push_back('\0');
+    cab_sha256::update(ctx, header.data(), header.size());
+    cab_sha256::update(ctx, data.data(), data.size());
+    return true;
+}
+
+static bool runtimeCoreHash(const std::string& dir, char outHex[65])
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string bridge, frontend, arm;
+    if (fs::exists(dir + "/aarch64/bridge_aarch64", ec)) {
+        bridge = dir + "/aarch64/bridge_aarch64";
+        frontend = dir + "/x86_64/clap-arm64-bridge.clap";
+        arm = dir + "/armv7/bridge_armv7";
+    } else {
+        bridge = dir + "/bridge_aarch64";
+        frontend = dir + "/clap-arm64-bridge.clap";
+        arm = dir + "/bridge_armv7";
+    }
+    cab_sha256::Ctx ctx;
+    cab_sha256::init(ctx);
+    if (!hashNamedFile(ctx, "bridge_aarch64", bridge))
+        return false;
+    if (!hashNamedFile(ctx, "clap-arm64-bridge.clap", frontend))
+        return false;
+    if (fs::exists(arm, ec))
+        hashNamedFile(ctx, "bridge_armv7", arm);  /* optional; unreadable -> not fed */
+    uint8_t digest[32];
+    cab_sha256::final(ctx, digest);
+    cab_sha256::hex(digest, outHex);
+    return true;
+}
+
+static bool parseRuntimeMarker(const std::string& path, std::string& source,
+                               std::string& root, std::string& manager,
+                               std::string& managerArg, std::string& hash)
+{
+    std::ifstream in(path);
+    if (!in)
+        return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        /* Full-line comments only, matching cab_manager.conf_value: a
+         * value may contain '#'. */
+        size_t first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#')
+            continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string key = trim(line.substr(0, eq));
+        std::string val = trim(line.substr(eq + 1));
+        if (key == "source") source = val;
+        else if (key == "root") root = val;
+        else if (key == "manager") manager = val;
+        else if (key == "manager_arg") managerArg = val;
+        else if (key == "hash") hash = val;
+    }
+    return true;
+}
+
+static void spawnRuntimeRefresh(const std::string& manager, const std::string& managerArg,
+                                const std::string& root, const std::string& source)
+{
+    /* Build the argument vector before forking: between fork and exec
+     * only async-signal-safe calls are allowed (the DAW may be
+     * multithreaded and hold the malloc/stdio locks at fork time). */
+    std::vector<std::string> args = {manager};
+    if (!managerArg.empty())
+        args.push_back(managerArg);
+    if (!root.empty()) {
+        args.push_back("--root");
+        args.push_back(root);
+    }
+    args.push_back("runtime");
+    args.push_back("--if-stale");
+    args.push_back("--from");
+    args.push_back(source);
+    std::vector<char*> argv;
+    for (std::string& a : args)
+        argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    pid_t pid = fork();
+    if (pid < 0)
+        return;
+    if (pid == 0) {
+        /* First child: fork the grandchild that execs, then exit, so the
+         * grandchild is reparented and never becomes a zombie. */
+        pid_t pid2 = fork();
+        if (pid2 != 0)
+            _exit(pid2 < 0 ? 127 : 0);
+        /* Grandchild, async-signal-safe calls only: detach from the
+         * DAW's session and process group (a SIGHUP or Ctrl-C aimed at
+         * the DAW must not kill a refresh mid-commit), point stdio at
+         * /dev/null, drop every inherited descriptor (audio devices,
+         * other instances' memfds), then exec. */
+        setsid();
+        int nullfd = open("/dev/null", O_RDWR);
+        if (nullfd >= 0) {
+            dup2(nullfd, STDIN_FILENO);
+            dup2(nullfd, STDOUT_FILENO);
+            dup2(nullfd, STDERR_FILENO);
+            if (nullfd > STDERR_FILENO)
+                close(nullfd);
+        }
+        if (syscall(__NR_close_range, 3u, ~0u, 0u) != 0)
+            for (int fd = 3; fd < 1024; fd++)
+                close(fd);
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
+static void checkRuntimeFreshness(const Settings& s)
+{
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        if (s.bridgeBin.empty() || !s.runtime.empty())
+            return;
+        const std::string runtimeDir = pathDir(s.bridgeBin);
+        const std::string markerPath = runtimeDir + "/.runtime-source";
+        /* Trust check: the marker names the program this process execs,
+         * so accept it only when owned by this user and not writable by
+         * group/others. */
+        struct stat st;
+        if (stat(markerPath.c_str(), &st) != 0
+            || st.st_uid != geteuid()
+            || (st.st_mode & (S_IWGRP | S_IWOTH)))
+            return;
+        std::string source, root, manager, managerArg, hash;
+        if (!parseRuntimeMarker(markerPath, source, root, manager, managerArg, hash))
+            return;
+        if (source.empty() || hash.empty() || source[0] != '/')
+            return;
+        /* The manager must be an absolute executable path (no PATH
+         * search inside the DAW); manager_arg (the cab_manager.py script
+         * when the marker was written by `python3 tools/cab_manager.py`)
+         * must be absolute too. */
+        if (manager.empty() || manager[0] != '/' || access(manager.c_str(), X_OK) != 0)
+            return;
+        if (!managerArg.empty() && managerArg[0] != '/')
+            return;
+        char srcHash[65], rtHash[65];
+        if (!runtimeCoreHash(source, srcHash) || !runtimeCoreHash(runtimeDir, rtHash))
+            return;
+        if (hash == srcHash && hash == rtHash)
+            return;  /* fresh */
+        traceEvent("runtime-stale", source);
+        spawnRuntimeRefresh(manager, managerArg, root, source);
+    });
+}
+#endif
+
 /* ---- system-VM transport (Windows: ivshmem, macOS: RAM-backed) ----
  * With a runtime dir configured, the front-end launches qemu-system-
  * aarch64 itself: the guest image boots the same bridge_aarch64, and
@@ -374,7 +581,7 @@ static std::string qemuKV(const std::string& v)
 
 /* Serial wake channel: a virtconsole whose chardev is a UDP socket on
  * localhost. qemu binds wakePort (localport) and connects to readyPort
- * (remote) — a connected UDP socket only accepts datagrams from that
+ * (remote); a connected UDP socket only accepts datagrams from that
  * peer, so the host binds its wake socket to readyPort and sends
  * one-byte wake datagrams to wakePort after each command publish (and
  * every ~10 ms while spinning on reply). The guest bridge blocks on
@@ -2058,7 +2265,7 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     applyEnv("CAB_TRACE", s.trace);
     applyEnv("CAB_ARCH", s.arch);
     /* A relative plugin path would make the write-confinement directory
-     * (and the VM share) relative to the DAW's cwd — often $HOME.
+     * (and the VM share) relative to the DAW's cwd (often $HOME).
      * Resolve it against the cwd once, here. */
     if (!s.pluginPath.empty() && s.pluginPath[0] != '/'
 #ifdef _WIN32
@@ -2092,6 +2299,9 @@ bool CLAP_ABI entryInit(const char* pluginPath)
                                                              : "/bridge_aarch64");
     g_settings = s;
     traceInit(s);
+#ifdef __linux__
+    checkRuntimeFreshness(s);
+#endif
     traceEvent("module-init", std::string("plugin=") + s.pluginPath +
                (s.runtime.empty() ? " transport=qemu-user" : " transport=vm"));
     initDescriptor();
