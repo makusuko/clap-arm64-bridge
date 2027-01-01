@@ -124,11 +124,13 @@ truncate -s "$SIZE" "$SHM"
 # Z:\ paths for the Windows side (single backslashes).
 Z() { printf 'Z:%s' "$(printf '%s' "$1" | sed 's|/|\\|g')"; }
 
+# panic=-1 + -no-reboot: a guest kernel panic exits qemu instead of
+# resetting (a reset would re-run the initramfs against the same block).
 LAUNCH="$(Z "$WORK/launcher.exe") $(Z "$WORK/launch-qemu.sh")"
 LAUNCH="$LAUNCH -machine virt -cpu cortex-a57 -m 512M -smp 2"
-LAUNCH="$LAUNCH -display none -serial file:$(Z "$WORK/serial.log") -nic none"
+LAUNCH="$LAUNCH -display none -serial file:$(Z "$WORK/serial.log") -nic none -no-reboot"
 LAUNCH="$LAUNCH -kernel $(Z "$WORK/vmlinuz") -initrd $(Z "$WORK/initramfs.cpio.gz")"
-LAUNCH="$LAUNCH -append console=ttyAMA0"
+LAUNCH="$LAUNCH -append \"console=ttyAMA0 panic=-1\""
 LAUNCH="$LAUNCH -object memory-backend-file,id=shm,mem-path=$(Z "$SHM"),size=$SIZE,share=on"
 LAUNCH="$LAUNCH -device ivshmem-plain,memdev=shm"
 LAUNCH="$LAUNCH -virtfs local,path=$(Z "$WORK/plugdir"),mount_tag=plugins,security_model=none,readonly=on"

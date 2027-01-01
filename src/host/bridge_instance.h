@@ -105,6 +105,11 @@ public:
      * concurrent launch). Timeouts we enforce ourselves do not set it.
      * Lets callers retry a launch with fresh wake ports. */
     bool guestDied() const;
+    /* True once the guest published BRIDGE_GUEST_READY in the spare i7
+     * word (its magic check passed). Combined with guestDied(): a death
+     * before the marker is a launch race (retryable with fresh ports); a
+     * death after it is a panic or crash mid-command (never retry). */
+    bool guestReady() const;
     bool open(const std::string& pluginPath, BridgeInfo& info);
     /* All returns false when the command failed or the bridge died. */
     bool setRateAndBlock(float sampleRate, int32_t maxBlockSize);

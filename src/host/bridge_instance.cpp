@@ -799,6 +799,16 @@ bool BridgeInstance::guestDied() const
     return impl_->guestDiedFlag;
 }
 
+bool BridgeInstance::guestReady() const
+{
+    /* Written once by the guest after its magic check; a launch-time
+     * death leaves the word zero (the host memset the block). No lock:
+     * the word is written once at guest startup and read here after a
+     * death observation, when no guest writer exists anymore. */
+    return impl_->sh
+        && __atomic_load_n(&impl_->sh->i7, __ATOMIC_ACQUIRE) == BRIDGE_GUEST_READY;
+}
+
 bool BridgeInstance::isOpen() const
 {
     std::lock_guard<std::mutex> g(impl_->lock);

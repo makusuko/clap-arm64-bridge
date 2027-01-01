@@ -575,7 +575,14 @@ builds it and uploads it as an artifact.
   designed-for but not implemented. Testing on real Windows hardware
   is still pending. A crashed DAW also leaves its guest VMs running
   (no parent-death mechanism on Windows yet; macOS uses qemu's
-  `-run-with exit-with-parent=on`, which needs qemu >= 7.2).
+  `-run-with exit-with-parent=on`, which needs qemu >= 10.2).
+- **Guest panics exit the VM.** All VM launches pass `panic=-1` (kernel
+  cmdline) and `-no-reboot`: a guest kernel panic reboots at once and
+  qemu exits instead of resetting, because a reset would re-run the
+  initramfs and re-carve the shared block under the host's feet. The
+  host observes the exit as a dead guest; the launch-race retry (fresh
+  wake ports) only applies to guests that died before publishing their
+  ready marker, never to a panic or crash mid-command.
 - **No GUI extension**: the DAW's generic parameter UI is used.
 - **CLAP guests**: first plug-in of a bundle only; one audio port per
   direction (up to 8 channels); note inputs only (no note outputs, no

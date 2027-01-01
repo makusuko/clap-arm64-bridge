@@ -66,10 +66,12 @@ cp build/aarch64/test_gain.so build/aarch64/test_gain.clap "$WORK/plugdir/"
 
 # cab_shm selects the RAM-backed transport in the guest init; the ctl
 # share carries the block address back to the host.
+# panic=-1 + -no-reboot: a guest kernel panic exits qemu instead of
+# resetting (a reset would re-carve the block out of the guest RAM).
 LAUNCH="$QEMU -machine virt$MACHINE_ACCEL,memory-backend=mem -cpu $CPU -m ${RAM_MB}M -smp 2"
-LAUNCH="$LAUNCH -display none -serial file:$WORK/serial.log -nic none"
+LAUNCH="$LAUNCH -display none -serial file:$WORK/serial.log -nic none -no-reboot"
 LAUNCH="$LAUNCH -kernel $WORK/vmlinuz -initrd $WORK/initramfs.cpio.gz"
-LAUNCH="$LAUNCH -append \"console=ttyAMA0 cab_shm\""
+LAUNCH="$LAUNCH -append \"console=ttyAMA0 cab_shm panic=-1\""
 LAUNCH="$LAUNCH -object memory-backend-file,id=mem,size=$RAM_BYTES,mem-path=$SHM,share=on"
 LAUNCH="$LAUNCH -virtfs local,path=$WORK/plugdir,mount_tag=plugins,security_model=none,readonly=on"
 LAUNCH="$LAUNCH -virtfs local,path=$WORK/ctldir,mount_tag=cabctl,security_model=none"

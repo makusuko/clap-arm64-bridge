@@ -152,7 +152,16 @@ architecture.
   launch with a fresh pair on a bind race: including when qemu dies at
   startup (wakePort race: `BridgeInstance::guestDied()` distinguishes
   it from plug-in errors and our own timeouts; pluginInit/ensureOpen
-  retry open() only on observed guest death, VM transports only).
+  retry open() only on observed guest death before the guest's ready
+  marker, VM transports only). The guest publishes `BRIDGE_GUEST_READY`
+  in the spare i7 word once its magic check passed (bridge_main.c); a
+  death after that marker is a panic/crash mid-command and is never
+  retried. All VM launches (front-end + the four VM test scripts) pass
+  `panic=-1` + `-no-reboot`: a guest kernel panic exits qemu instead of
+  resetting, because a reset would re-run the initramfs and re-carve
+  the shared block under the host's feet. macOS additionally uses
+  `-run-with exit-with-parent=on` (qemu >= 10.2) since Darwin has no
+  PR_SET_PDEATHSIG.
   Tests pass the ports via CAB_WAKE_PORT/CAB_READY_PORT, with a helper
   holding them bound until just before launch. ivshmem facts: BAR2 is the shared memory, BAR0 is a 256-byte
   register block; the guest kernel needs the default highmem machine

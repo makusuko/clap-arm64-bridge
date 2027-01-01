@@ -33,6 +33,15 @@ extern "C" {
  * installed front-ends on `runtime` runs after a package upgrade. */
 #define BRIDGE_MAGIC 0x32414243u /* 'CAB2' */
 
+/* Written by the guest into the spare i7 word once its magic check has
+ * passed (bridge_main.c). The host reads it to tell a launch-time death
+ * (a wake-port bind race: retry with fresh ports) from a later death
+ * (guest panic or crash mid-command: never retry, that would mask the
+ * real error). Mixed-version pairs stay safe: an old guest never writes
+ * the word, an old host never reads it, and no payload field is
+ * involved, so the magic does not move. */
+#define BRIDGE_GUEST_READY 0x52445932 /* 'RDY2' */
+
 /* Guest plug-in formats, reported in OPEN's i6. */
 enum BridgeFormat {
     BRIDGE_FORMAT_VST2 = 0,
@@ -192,7 +201,7 @@ typedef struct {
     uint8_t data[BRIDGE_MAX_DATA];
     /* Appended in protocol v2; earlier fields keep their v1 offsets. */
     volatile uint32_t hostRequests; /* guest -> host, BridgeHostRequest bits */
-    volatile int32_t i6, i7;        /* i6: OPEN reply format; i7: spare */
+    volatile int32_t i6, i7;        /* i6: OPEN reply format; i7: BRIDGE_GUEST_READY */
     volatile uint64_t u0, u1;       /* u0: CLAP_PARAM_INFO cookie; u1: spare */
     BridgeClapEvent clapEvents[BRIDGE_MAX_EVENTS]; /* CLAP mode PROCESS input */
 } BridgeShared;

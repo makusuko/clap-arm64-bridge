@@ -69,10 +69,12 @@ cp "$IMG/vmlinuz" "$IMG/initramfs.cpio.gz" "$WORK/"
     || { echo "vm-test: run ./build.sh local first" >&2; exit 2; }
 mkdir "$WORK/plugdir"
 cp build/aarch64/test_gain.so build/aarch64/test_gain.clap "$WORK/plugdir/"
+# panic=-1 + -no-reboot: a guest kernel panic exits qemu instead of
+# resetting (a reset would re-run the initramfs and re-carve the block).
 LAUNCH="$QEMU -machine virt$MACHINE_ACCEL -cpu $CPU -m 512M -smp 2"
-LAUNCH="$LAUNCH -display none -serial file:$WORK/serial.log -nic none"
+LAUNCH="$LAUNCH -display none -serial file:$WORK/serial.log -nic none -no-reboot"
 LAUNCH="$LAUNCH -kernel $WORK/vmlinuz -initrd $WORK/initramfs.cpio.gz"
-LAUNCH="$LAUNCH -append console=ttyAMA0"
+LAUNCH="$LAUNCH -append \"console=ttyAMA0 panic=-1\""
 LAUNCH="$LAUNCH -object memory-backend-file,id=shm,mem-path=$SHM,size=$SIZE,share=on"
 LAUNCH="$LAUNCH -device ivshmem-plain,memdev=shm"
 LAUNCH="$LAUNCH -virtfs local,path=$WORK/plugdir,mount_tag=plugins,security_model=none,readonly=on"

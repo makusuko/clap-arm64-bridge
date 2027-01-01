@@ -323,13 +323,18 @@ static VmLaunch vmSetup()
      * the guest sees them read-only at /plugins. */
     resolveGuestPlugin(vm, g_settings.pluginPath, pathDir(rt) + "\\plugins");
 
+    /* panic=-1 + -no-reboot: a guest kernel panic reboots at once and
+     * qemu exits instead of resetting; a reset would re-run the
+     * initramfs and re-carve the shared block under the host's feet.
+     * The host observes the exit as a dead guest. */
     vm.cmd = {
         rt + "\\qemu-system-aarch64.exe",
         "-machine", "virt", "-cpu", "cortex-a57", "-m", "512M", "-smp", "2",
         "-display", "none", "-serial", "null:", "-nic", "none",
+        "-no-reboot",
         "-kernel", rt + "\\vmlinuz",
         "-initrd", rt + "\\initramfs.cpio.gz",
-        "-append", "console=ttyAMA0",
+        "-append", "console=ttyAMA0 panic=-1",
         "-object", "memory-backend-file,id=shm,mem-path=" + qemuKV(vm.shmPath) +
                    ",size=" + std::to_string(region) + ",share=on",
         "-device", "ivshmem-plain,memdev=shm",
@@ -408,11 +413,16 @@ static VmLaunch vmSetup()
             "-nic", "none",
             /* macOS has no PR_SET_PDEATHSIG: qemu exits when the DAW
              * (its parent) dies, so a crashed DAW leaves no orphan VM
-             * (qemu >= 7.2). */
+             * (qemu >= 10.2). */
             "-run-with", "exit-with-parent=on",
+            /* panic=-1 + -no-reboot: a guest kernel panic reboots at
+             * once and qemu exits instead of resetting; a reset would
+             * re-run the initramfs and re-carve the shared block under
+             * the host's feet (the panic text lands in serial.log). */
+            "-no-reboot",
             "-kernel", rt + "/vmlinuz",
             "-initrd", rt + "/initramfs.cpio.gz",
-            "-append", "console=ttyAMA0 cab_shm",
+            "-append", "console=ttyAMA0 cab_shm panic=-1",
             "-object", "memory-backend-file,id=mem,mem-path=" + qemuKV(vm.shmPath) +
                        ",size=" + std::to_string(kGuestRamBytes) + ",share=on",
             "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none,readonly=on",
@@ -733,8 +743,12 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
         /* A qemu chardev bind race with a concurrent launch kills the
          * guest at startup; retry with fresh wake ports (VM transports
          * only). Plug-in errors leave the guest alive and are not
-         * retried, and neither are our own command timeouts. */
-        bool retry = !g_settings.runtime.empty() && self->bridge->guestDied() && attempt < 2;
+         * retried, and neither are our own command timeouts. A guest
+         * that passed its magic check (BRIDGE_GUEST_READY) and died
+         * later panicked or crashed mid-command: retrying would mask
+         * the real error. */
+        bool retry = !g_settings.runtime.empty() && self->bridge->guestDied()
+                     && !self->bridge->guestReady() && attempt < 2;
         fprintf(stderr, "clap-arm64-bridge: failed to open %s through the bridge%s\n",
                 guestPath.c_str(), retry ? " (retrying)" : "");
         delete self->bridge;
@@ -1649,8 +1663,10 @@ struct PresetProvider {
                 opened = true;
                 return true;
             }
-            /* Same wake-port race retry as pluginInit (VM transports). */
-            bool retry = !g_settings.runtime.empty() && bridge->guestDied() && attempt < 2;
+            /* Same wake-port race retry as pluginInit (VM transports);
+             * deaths after the guest's ready marker are not retried. */
+            bool retry = !g_settings.runtime.empty() && bridge->guestDied()
+                         && !bridge->guestReady() && attempt < 2;
             delete bridge;
             bridge = nullptr;
             removeVmTemp(vmTempDir);

@@ -432,6 +432,12 @@ int main(int argc, char** argv)
         fprintf(stderr, "bridge: bad magic in the shared block\n");
         return 1;
     }
+    /* Publish that the magic check passed (spare word i7, written once):
+     * the host limits its launch-race retry to guests that died before
+     * this marker; a guest that died later panicked or crashed
+     * mid-command and must not be retried. A 32-bit aligned scalar, so
+     * the direct access is safe on the ivshmem device-memory BAR. */
+    __atomic_store_n(&sh->i7, BRIDGE_GUEST_READY, __ATOMIC_RELEASE);
 
     uint32_t handled = 0;
     for (;;) {
