@@ -30,6 +30,7 @@ jobs:
           python3 tests/cab-manager-mac-test.py
           python3 tests/cab-manager-describe-test.py
           python3 tests/cab-manager-armv7-test.py
+          python3 tests/cab-manager-columns-test.py
       - name: Real Open MPC plug-in tests (network; cached in build/real-root)
         run: ./build.sh real
       - name: clap-validator (skips cleanly when not installed)

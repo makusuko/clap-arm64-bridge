@@ -30,13 +30,16 @@ refreshes it manually (e.g. after a package upgrade) and refreshes installed
 front-ends whose protocol may have changed.
 .SH COMMANDS
 .TP
-.B available [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N]
+.B available [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N] [--columns LIST]
 List all plug-ins available in the catalog (N = 0 lists all).
 ARCH filters to plug-ins with a build for that architecture (aarch64 or
-armv7).
+armv7). LIST selects the shown columns (id,name,kind,version,arch,
+license,author,description; default id,name,kind,version,arch; license
+is opt-in).
 .TP
-.B search [QUERY] [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N]
-Search the catalog (N = 0 lists all; ARCH filters as above).
+.B search [QUERY] [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N] [--columns LIST]
+Search the catalog (N = 0 lists all; ARCH and LIST as above). The
+description column shows the catalog summary, truncated to 72 chars.
 .TP
 .B info PLUGIN
 Show a plug-in and its versions.
@@ -61,10 +64,13 @@ Update installed plug-ins to the newest stable build (aarch64 preferred;
 the installed arch is kept when the new version still offers it,
 otherwise the switch is announced; the uid identity is unchanged).
 .TP
-.B list [--offline]
+.B list [--offline] [--columns LIST]
 List installed plug-ins with their source (openmpc catalog, local file, or
 manual: front-ends in ~/.clap that cab-manager did not install) and
-available updates.
+available updates. LIST selects the shown columns (id,name,version,
+fmt,ident,arch,source,description; default id,name,version,fmt,ident,
+source); the description column reads the front-end config file,
+truncated to 60 chars.
 .TP
 .B remove PLUGIN...
 Remove installed plug-ins.

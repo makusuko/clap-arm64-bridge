@@ -414,14 +414,23 @@ catalog and yabridgectl-style install/update:
 ./build/cab-manager available --arch aarch64   # ...only what the bridge can run
 ./build/cab-manager available --arch armv7      # ...only 32-bit ARM builds
 ./build/cab-manager search 606                 # browse the catalog
+./build/cab-manager search 606 --columns id,name,description
 ./build/cab-manager info tr-6w6                # versions, payload availability
 ./build/cab-manager install tr-6w6             # download + install into ~/.clap
 ./build/cab-manager update                     # bring everything up to date
 ./build/cab-manager list                       # installed + source + updates
+./build/cab-manager list --columns id,arch,description
 ./build/cab-manager remove tr-6w6
 ./build/cab-manager runtime --from "$PWD/build" # optional: manually (re)install
                                                 # the runtime (automatic on first install)
 ```
+
+`search`/`available` show `id,name,kind,version,arch` by default (license
+is opt-in); `--columns` picks any of `id,name,kind,version,arch,license,
+author,description` (description = the catalog summary, truncated).
+`list` defaults to `id,name,version,fmt,ident,source` and additionally
+offers `arch` (from the registry) and `description` (read from the
+front-end config file).
 
 `list` shows each installed plug-in's **source**: `openmpc` (installed from
 the Open MPC catalog), `local file` (installed from a `--catalog file://...`

@@ -148,6 +148,11 @@ shared memory between them. See README.md for the architecture.
   `format` + `clap_id` + `arch`; `list` shows format and identity.
   `elf_arch()` classifies payload ELFs (EM_AARCH64/ELF64 vs EM_ARM/ELF32);
   `payload_format()` parses both ELF64 and ELF32 dynamic symbol tables.
+  Table output goes through `render_table` + `parse_columns`:
+  `search`/`available` default to id,name,kind,version,arch (license
+  opt-in) and offer author/description (catalog summary, truncated);
+  `list` defaults to id,name,version,fmt,ident,source and offers arch
+  (registry) and description (config file).
 - FUTEX_WAIT blocks while the word *equals* the expected value: wait on the
   value just read, never on the value being waited for.
 - The shared futexes must stay shared (non-PRIVATE): both processes map the

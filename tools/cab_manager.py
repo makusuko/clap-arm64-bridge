@@ -1370,6 +1370,8 @@ def arch_label(plugin, latest):
     build exists, 'no (<other asset keys>)' when none. Non-payload asset
     keys (sdk) are not archs."""
     if latest:
+        # latest comes from pick_version, so at least one payload arch
+        # is present.
         archs = set()
         if aarch64_asset(latest) or clap_asset(latest):
             archs.add("aarch64")
@@ -1386,6 +1388,89 @@ def arch_label(plugin, latest):
             archs.update((v.get("assets") or {}).keys())
     archs -= {"aarch64", "clap", "armv7", "sdk"}
     return "no" + (f" ({','.join(sorted(archs))})" if archs else "")
+
+
+# ---------------------------------------------------------------- tables
+
+def parse_columns(arg, specs, default):
+    """--columns value -> list of column names (default when unset).
+    Unknown names fail, listing the valid ones."""
+    if not arg:
+        return list(default)
+    cols = [c.strip() for c in arg.split(",") if c.strip()]
+    if not cols:
+        fail("--columns needs at least one column name")
+    unknown = [c for c in cols if c not in specs]
+    if unknown:
+        fail(f"unknown column(s): {', '.join(unknown)}; valid: "
+             f"{', '.join(sorted(specs))}")
+    return cols
+
+
+def _cell(v):
+    """One table cell: str() plus control-character sanitizing, so
+    catalog-supplied text (author, summary, name) cannot inject terminal
+    escape sequences or break the table layout."""
+    s = str(v)
+    return "".join("?" if ord(c) < 32 or 0x7f <= ord(c) <= 0x9f else c for c in s)
+
+
+def render_table(columns, specs, rows):
+    """Render rows (dicts column name -> value) as a padded table.
+    specs maps name -> (header, width); non-last cells are padded to
+    the width (never truncated: long ids printed in full, like the old
+    fixed-format output), the last column prints unpadded. Callers
+    pre-truncate free-text values (name, description). Line ends are
+    right-stripped."""
+    lines = []
+    header = " ".join(specs[c][0].ljust(specs[c][1]) for c in columns).rstrip()
+    lines.append(header)
+    for row in rows:
+        cells = []
+        for i, c in enumerate(columns):
+            v = _cell(row.get(c, ""))
+            cells.append(v if i == len(columns) - 1 else v.ljust(specs[c][1]))
+        lines.append(" ".join(cells).rstrip())
+    return lines
+
+
+SEARCH_COLUMN_SPECS = {
+    "id": ("ID", 28),
+    "name": ("NAME", 32),
+    "kind": ("KIND", 10),
+    "version": ("VERSION", 10),
+    "arch": ("ARCH", 12),
+    "license": ("LICENSE", 14),
+    "author": ("AUTHOR", 24),
+    "description": ("DESCRIPTION", 72),
+}
+SEARCH_DEFAULT_COLUMNS = ["id", "name", "kind", "version", "arch"]
+
+LIST_COLUMN_SPECS = {
+    "id": ("ID", 28),
+    "name": ("NAME", 32),
+    "version": ("VERSION", 10),
+    "fmt": ("FMT", 5),
+    "ident": ("UID/CLAP-ID", 24),
+    "arch": ("ARCH", 8),
+    "source": ("SOURCE", 14),
+    "description": ("DESCRIPTION", 60),
+}
+LIST_DEFAULT_COLUMNS = ["id", "name", "version", "fmt", "ident", "source"]
+
+
+def conf_value(conf, key):
+    """A `key = value` line from a front-end config file, "" when the
+    file or the key is absent. Read as UTF-8 with replacement (the
+    writer uses UTF-8; the locale encoding may be ASCII under a C
+    locale, which would raise UnicodeDecodeError on non-ASCII text)."""
+    try:
+        for line in Path(conf).read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(key + " = "):
+                return line[len(key) + 3:].strip()
+    except OSError:
+        pass
+    return ""
 
 
 def cmd_search(paths, catalog, args):
@@ -1409,14 +1494,25 @@ def cmd_search(paths, catalog, args):
     if not rows:
         info("no matches")
         return
-    print(f"{'ID':<28} {'NAME':<32} {'KIND':<10} {'VERSION':<10} {'ARCH':<12} LICENSE")
+    columns = parse_columns(getattr(args, "columns", None),
+                            SEARCH_COLUMN_SPECS, SEARCH_DEFAULT_COLUMNS)
     shown = rows if args.limit <= 0 else rows[:args.limit]
+    table = []
     for p, latest in shown:
         # Version shown: newest stable supported build, else newest beta.
         shown_ver = latest or pick_version(p, beta=True)
-        ver = shown_ver.get("version", "-") if shown_ver else "-"
-        print(f"{p['id']:<28} {p.get('name', '')[:32]:<32} {p.get('kind', ''):<10} "
-              f"{ver:<10} {arch_label(p, latest):<12} {p.get('license', '')}")
+        table.append({
+            "id": p["id"],
+            "name": str(p.get("name") or "")[:SEARCH_COLUMN_SPECS["name"][1]],
+            "kind": p.get("kind", ""),
+            "version": shown_ver.get("version", "-") if shown_ver else "-",
+            "arch": arch_label(p, latest),
+            "license": p.get("license", ""),
+            "author": p.get("author", ""),
+            "description": str(p.get("summary") or "")[:SEARCH_COLUMN_SPECS["description"][1]],
+        })
+    for line in render_table(columns, SEARCH_COLUMN_SPECS, table):
+        print(line)
     if len(rows) > len(shown):
         info(f"... {len(rows) - len(shown)} more (raise --limit)")
 
@@ -1472,47 +1568,63 @@ def source_label(entry, pid, catalog, offline):
 def cmd_list(paths, catalog, args):
     reg = paths.load_registry()
     managed = {str(Path(e.get("clap", ""))) for e in reg["plugins"].values()}
-    lines = []
+    columns = parse_columns(getattr(args, "columns", None),
+                            LIST_COLUMN_SPECS, LIST_DEFAULT_COLUMNS)
+    want_desc = "description" in columns
+    rows = []
     for pid, e in sorted(reg["plugins"].items()):
         # Identity key: the VST2 uid, or the plug-in's own CLAP id.
-        ident = e.get("uid") or e.get("clap_id") or "-"
-        fmt = e.get("format") or ("clap" if e.get("clap_id") else "vst2")
-        line = f"{pid:<28} {e.get('name', '')[:32]:<32} {e.get('version', '?'):<10} {fmt:<5} {ident:<24}"
-        line += f"{source_label(e, pid, catalog, args.offline)}"
+        row = {
+            "id": pid,
+            "name": str(e.get("name") or "")[:LIST_COLUMN_SPECS["name"][1]],
+            "version": e.get("version", "?"),
+            "fmt": e.get("format") or ("clap" if e.get("clap_id") else "vst2"),
+            "ident": e.get("uid") or e.get("clap_id") or "-",
+            "arch": e.get("arch") or "aarch64",
+            "source": source_label(e, pid, catalog, args.offline),
+            "description": (conf_value(e.get("conf", ""), "description")
+                            [:LIST_COLUMN_SPECS["description"][1]]) if want_desc else "",
+        }
+        hint = ""
         if catalog and not args.offline:
             try:
                 latest = pick_version(find_plugin(catalog, pid),
                                      allow_armv7=not (paths.is_windows or paths.is_mac))
                 if latest and latest.get("version") != e.get("version"):
-                    line += f"  -> update to {latest.get('version')}"
+                    hint = f"  -> update to {latest.get('version')}"
             except SystemExit:
                 pass
-        lines.append(line)
+        row["hint"] = hint
+        rows.append(row)
     # Front-ends in the CLAP dir that cab-manager did not install (manual
     # copies, hand-written config files, other tools).
     if paths.clap_dir.is_dir():
         for clap in sorted(paths.clap_dir.glob("*.clap")):
             if str(clap) in managed:
                 continue
-            name, uid, fmt = clap.stem, "-", "-"
             conf = Path(str(clap) + ".conf")
-            if conf.exists():
-                for line in conf.read_text().splitlines():
-                    if line.startswith("name = "):
-                        name = line[len("name = "):].strip()
-                    elif line.startswith("uid = "):
-                        uid = line[len("uid = "):].strip()
-                    elif line.startswith("clap_id = "):
-                        uid = line[len("clap_id = "):].strip()
-                        fmt = "clap"
-            lines.append(f"{clap.name:<28} {name[:32]:<32} {'-':<10} {fmt:<5} {uid:<24}"
-                         f"manual (not managed by cab-manager)")
-    if not lines:
+            name = conf_value(conf, "name") or clap.stem
+            ident = conf_value(conf, "clap_id") or conf_value(conf, "uid") or "-"
+            fmt = "clap" if conf_value(conf, "clap_id") else "-"
+            rows.append({
+                "id": clap.name,
+                "name": str(name)[:LIST_COLUMN_SPECS["name"][1]],
+                "version": "-",
+                "fmt": fmt,
+                "ident": ident,
+                "arch": conf_value(conf, "arch") or "-",
+                "source": "manual (not managed by cab-manager)",
+                "description": (conf_value(conf, "description")
+                                [:LIST_COLUMN_SPECS["description"][1]]) if want_desc else "",
+                "hint": "",
+            })
+    if not rows:
         info("nothing installed (try: cab-manager available)")
         return
-    print(f"{'ID':<28} {'NAME':<32} {'VERSION':<10} {'FMT':<5} {'UID/CLAP-ID':<24} SOURCE")
-    for line in lines:
-        print(line)
+    lines = render_table(columns, LIST_COLUMN_SPECS, rows)
+    print(lines[0])
+    for line, row in zip(lines[1:], rows):
+        print(line + row["hint"])
 
 
 def cmd_path(paths, args):
@@ -1551,7 +1663,8 @@ def main(argv=None):
                         description="Search the catalog by name, id, author, summary or tags.",
                         epilog="examples:\n"
                                "  cab-manager search 606\n"
-                               "  cab-manager search drum --kind instrument --arch aarch64")
+                               "  cab-manager search drum --kind instrument --arch aarch64\n"
+                               "  cab-manager search 606 --columns id,name,description")
     sp.add_argument("query", nargs="?", default="", help="search term (empty: list all)")
     sp.add_argument("--kind", choices=["instrument", "effect"], help="filter by plug-in kind")
     sp.add_argument("--tag", help="filter by tag (e.g. drums)")
@@ -1559,6 +1672,10 @@ def main(argv=None):
                     help="only plug-ins with a build for this architecture "
                          "(aarch64 or armv7)")
     sp.add_argument("--limit", type=int, default=25, help="max results (0 = all)")
+    sp.add_argument("--columns",
+                    help="comma-separated columns to show: id,name,kind,version,arch,"
+                         "license,author,description (default: id,name,kind,version,arch; "
+                         "license is opt-in)")
 
     sp = sub.add_parser("available", help="list all plug-ins available in the catalog",
                         formatter_class=fmt,
@@ -1574,6 +1691,9 @@ def main(argv=None):
                     help="only plug-ins with a build for this architecture "
                          "(aarch64 or armv7)")
     sp.add_argument("--limit", type=int, default=0, help="max results (0 = all)")
+    sp.add_argument("--columns",
+                    help="comma-separated columns to show: id,name,kind,version,arch,"
+                         "license,author,description (default: id,name,kind,version,arch)")
 
     sp = sub.add_parser("info", help="show a plug-in and its versions", formatter_class=fmt,
                         description="Show a plug-in's author, license, summary and all "
@@ -1635,6 +1755,10 @@ def main(argv=None):
                                "  cab-manager list --offline   # no catalog fetch, no update hints")
     sp.add_argument("--offline", action="store_true",
                     help="do not fetch the catalog (no update hints, no source inference)")
+    sp.add_argument("--columns",
+                    help="comma-separated columns to show: id,name,version,fmt,ident,arch,"
+                         "source,description (default: id,name,version,fmt,ident,source; "
+                         "description reads the config file)")
 
     sp = sub.add_parser("remove", help="remove installed plug-ins", formatter_class=fmt,
                         description="Remove installed plug-ins: front-end, config file, "
