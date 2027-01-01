@@ -80,7 +80,7 @@
 
 /* Bump with every release; keep in sync with the host version string in
  * src/bridge/bridge_clap.c and packaging/build-packages.sh VERSION. */
-#define BRIDGE_VERSION "0.8.1"
+#define BRIDGE_VERSION "0.8.2"
 
 namespace {
 

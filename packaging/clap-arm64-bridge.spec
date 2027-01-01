@@ -1,5 +1,5 @@
 Name:           clap-arm64-bridge
-Version:        0.8.1
+Version:        0.8.2
 Release:        1%{?dist}
 Summary:        Run aarch64 and armv7 VST2/CLAP plug-ins on x86_64 Linux hosts (qemu-user bridge)
 License:        LGPLv3+
@@ -47,6 +47,12 @@ cp -a /src/dist/stage-rpm/. %{buildroot}/
 /usr/share/doc/clap-arm64-bridge/
 
 %changelog
+* Fri Jan 01 2027 makusuko <30700548+makusuko@users.noreply.github.com> - 0.8.2-1
+- 0.8.2: macOS DMG built on Linux via libdmg-hfsplus (tools/make-dmg.sh,
+  round-trip verified); macOS front-end strips at link time so no builder
+  paths ship; runtime refresh docs corrected per platform; cab-manager
+  runtime --if-stale without a source reports it instead of claiming
+  up to date
 * Fri Jan 01 2027 makusuko <30700548+makusuko@users.noreply.github.com> - 0.8.1-1
 - 0.8.1: cab-manager refreshes a stale runtime automatically (source hash
   marker; update with no arguments refreshes even with no plug-ins

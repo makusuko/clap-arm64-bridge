@@ -1,5 +1,5 @@
 Package: clap-arm64-bridge
-Version: 0.8.1
+Version: 0.8.2
 Section: sound
 Priority: optional
 Architecture: amd64
