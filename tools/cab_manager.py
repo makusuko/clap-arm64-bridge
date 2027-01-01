@@ -928,7 +928,7 @@ def cmd_runtime(paths, args):
     src = Path(args.runtime_src).resolve() if args.runtime_src else default_runtime_src(paths.platform)
     if not src:
         if getattr(args, "if_stale", False):
-            info("runtime is up to date")
+            info("no runtime source found; nothing to refresh")
             return
         fail("runtime source not found; pass --from <dir> with the bridge, "
              "sysroot and front-end (project build dir or packaged "

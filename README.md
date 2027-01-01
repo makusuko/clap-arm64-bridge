@@ -447,8 +447,9 @@ front-end) is copied **automatically** into
 `~/.local/share/clap-arm64-bridge`, from the packaged location
 `/usr/lib/clap-arm64-bridge` (RPM/DEB), a prefix/tarball install, or the
 project build dir. The runtime records a hash of its core components as
-installed (bridges, front-end, guest image; sysroots excluded) in a
-`.runtime-source` marker; when the source changes (a package upgrade or a
+installed (Linux: bridges + front-end; Windows: qemu-system-aarch64.exe +
+guest image + front-end; macOS: guest image + front-end; sysroots
+excluded) in a `.runtime-source` marker; when the source changes (a package upgrade or a
 rebuilt project dir), the next `install`/`update` **refreshes the runtime
 and all installed front-ends automatically** in one transaction. A runtime
 whose marker names another source (`cab-manager runtime --from ...`) is
@@ -467,8 +468,9 @@ so the spawn is side-effect-free when the manager's root differs from the
 front-end's. A mid-session refresh takes full effect after a DAW restart
 (the protocol magic check fails cleanly if a refresh lands between
 front-end and bridge versions). On Windows/macOS the hash covers the core
-files only (a qemu DLL or binary update alone is not detected; run
-`cab-manager runtime` after upgrading qemu).
+files only: Windows detects a qemu-system-aarch64.exe update but not its
+DLLs; macOS detects no qemu update at all (qemu comes from Homebrew).
+Run `cab-manager runtime` after upgrading qemu there).
 
 How an install works: the manager reads the catalog
 (`https://open-mpc.github.io/catalog.json`), picks the newest stable version

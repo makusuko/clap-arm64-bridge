@@ -321,8 +321,10 @@ shared memory between them. See README.md for the architecture.
   previous files. A parent's `--version` never propagates to dependencies.
   Installs auto-provision the per-user runtime on first use (from
   /usr/lib/clap-arm64-bridge, a prefix install, or a project build dir)
-  and auto-refresh it when the source's core components (bridges,
-  front-end, guest image; sysroots excluded) hash differently: the
+  and auto-refresh it when the source's core components hash
+  differently (Linux: bridges + front-end; Windows: qemu.exe + guest
+  image + front-end; macOS: guest image + front-end; sysroots
+  excluded): the
   runtime keeps a .runtime-source marker (conf-style: source, root,
   manager, manager_arg, hash = sha256 of the core components AS
   INSTALLED, so a source that changed mid-copy reads as stale on the
