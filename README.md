@@ -233,8 +233,11 @@ this project uses by default):
 ```
 
 `./build.sh macos` needs **zig** and **llvm-lipo** (override: `ZIG`,
-`LIPO`); it produces `build/macos/clap-arm64-bridge.clap` (universal2
-bundle) and a universal2 `clap_host_test` for smoke tests.
+`LIPO`); it produces `build/macos/clap-arm64-bridge.clap`
+(universal2 bundle) and a universal2 `clap_host_test` for smoke tests.
+The build strips at link time (`-Wl,-s`, before zig ad-hoc signs the
+arm64 slice) and uses zig caches inside gitignored `build/`, so no
+builder paths end up in the shipped binaries.
 
 The podman build also exports the container's sysroots to
 `build/aarch64-sysroot/` and `build/armv7-sysroot/`, trimmed to the
@@ -380,9 +383,10 @@ guest image, cab-manager and an `install.bat`. On the Windows machine:
 ### macOS
 
 `packaging/build-macos-pkg.sh [QEMU_MAC_DIR]` produces
-`dist/clap-arm64-bridge-<ver>-macos.tar.gz` (plus a `.dmg` when run on a
-Mac): the universal2 front-end bundle, the guest image, cab-manager and
-an `install.command`. On the Mac:
+`dist/clap-arm64-bridge-<ver>-macos.tar.gz` plus a compressed `.dmg`
+(hdiutil on macOS; on Linux via libdmg-hfsplus, verified by extract
+round-trip): the universal2 front-end bundle, the guest image,
+cab-manager and an `install.command`. On the Mac:
 
 1. Extract and run `install.command`: provisions
    `~/Library/Application Support/ClapARMBridge` (runtime + cab-manager;
@@ -609,12 +613,17 @@ image**, so every package gets that distro's glibc baseline:
 | `dist/*.rpm` | Rocky Linux 8 | 2.28: EL8/EL9, Fedora, recent openSUSE | `sudo dnf install dist/*.rpm` |
 | `dist/*.deb` | Debian bookworm | 2.36 | `sudo apt install ./dist/*.deb` |
 | `dist/*-linux-x86_64.tar.gz` | bookworm | 2.36 | extract, then `./install.sh [PREFIX]` (default `~/.local`) |
-| `dist/*-macos.tar.gz` (+ `.dmg` on a Mac) | this host (zig) | n/a (Mach-O) | extract, run `install.command` |
+| `dist/*-macos.tar.gz` (+ `.dmg`) | this host (zig) | n/a (Mach-O) | extract, run `install.command` |
 
 The macOS package is built by `packaging/build-macos-pkg.sh [QEMU_MAC_DIR]`
 (needs `./build.sh macos` + the guest image): payload tar.gz everywhere,
-plus a compressed `.dmg` via `hdiutil` when the script runs on macOS (no
-maintained HFS+ writer exists on Linux). `install.command` provisions
+plus a compressed `.dmg` (UDIF/zlib, the hdiutil UDZO format): via
+`hdiutil` on macOS, or on Linux via `tools/make-dmg.sh` (mkfs.hfsplus +
+libdmg-hfsplus from `tools/build-libdmg.sh`, pinned; needs hfsplus-tools
+on Fedora; Debian bookworm has no mkfs.hfsplus package). Every
+Linux-built image is verified by round-trip (fsck + extract + diff
+against the payload) before the script finishes, so filesystem-level
+corruption fails here instead of on a user's Mac. `install.command` provisions
 `~/Library/Application Support/ClapARMBridge` per user; wrappers install
 into `~/Library/Audio/Plug-Ins/CLAP` as `.clap` bundles. qemu comes from
 the payload, `QEMU_MAC_DIR`, or Homebrew on the target Mac.
@@ -668,14 +677,12 @@ builds it and uploads it as an artifact.
   `BridgeInstance` rejects it (Windows uses ivshmem). macOS uses it;
   the minimal Windows qemu patch path (below) would use it instead of
   ivshmem.
-- **macOS: unsigned build, DMG needs a Mac.** The package script emits a
-  tar.gz + install.command everywhere; a compressed .dmg is produced only
-  when the script runs on macOS (hdiutil): no maintained HFS+ writer
-  exists on Linux (libdmg-hfsplus segfaults on x86_64, Debian's hp*
-  tools cannot read modern volumes, Darling's hdiutil is an
-  attach/detach-only stub). Gatekeeper warns on first load of
-  the unsigned bundle (right-click > Open). Also one VM per plug-in
-  instance on macOS, like Windows.
+- **macOS: unsigned build.** The package script emits a tar.gz +
+  install.command everywhere and a compressed .dmg on macOS (hdiutil)
+  and on Linux (libdmg-hfsplus via tools/make-dmg.sh, round-trip
+  verified; still untested on a real Mac). Gatekeeper warns on first
+  load of the unsigned bundle (right-click > Open). Also one VM per
+  plug-in instance on macOS, like Windows.
 - **Windows needs a patched QEMU build: the main open risk.** Verified
   against qemu master: `memory-backend-file` is compiled only for POSIX
   hosts (`system/physmem.c`), so stock Windows builds (e.g.

@@ -68,3 +68,20 @@ jobs:
         with:
           name: clap-arm64-bridge-windows-zip
           path: dist/*-win-x86_64.zip
+
+  macos-dmg:
+    # DMG creation on Linux via libdmg-hfsplus. bookworm has no
+    # mkfs.hfsplus (hfsprogs was dropped from Debian), so this job
+    # runs on Fedora, which packages it as hfsplus-tools. Pin a
+    # supported Fedora release and bump it with Fedora's cycle.
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:44
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: dnf install -y hfsplus-tools cmake make gcc-c++ zlib-devel bzip2-devel xz-devel diffutils findutils tar gzip p7zip curl ca-certificates
+      - name: DMG creation test (build + round-trip verify)
+        run: tests/macos-dmg-test.sh
+        env:
+          CAB_DMG_TEST_REQUIRED: "1"

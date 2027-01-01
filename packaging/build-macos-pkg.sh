@@ -11,18 +11,20 @@
 #
 # Output:
 #   dist/clap-arm64-bridge-<ver>-macos.tar.gz   always
-#   dist/clap-arm64-bridge-<ver>-macos.dmg      only when run on macOS
-#                                               (hdiutil); DMG creation
-#                                               needs a Mac -- no
-#                                               maintained HFS+ writer
-#                                               exists on Linux
-#                                               (libdmg-hfsplus
-#                                               segfaults on x86_64,
-#                                               Debian's hp* tools
-#                                               cannot read modern
-#                                               volumes, Darling's
-#                                               hdiutil is an attach/
-#                                               detach-only stub).
+#   dist/clap-arm64-bridge-<ver>-macos.dmg      on macOS (hdiutil) and
+#                                               on Linux with
+#                                               mkfs.hfsplus (Fedora
+#                                               hfsplus-tools; Debian
+#                                               bookworm has none):
+#                                               tools/make-dmg.sh
+#                                               writes the UDIF via
+#                                               libdmg-hfsplus
+#                                               (tools/build-libdmg.sh,
+#                                               pinned; needs cmake, a
+#                                               C++ compiler and network
+#                                               on first run) and
+#                                               verifies it by
+#                                               extract round-trip
 #
 # Usage: packaging/build-macos-pkg.sh [QEMU_MAC_DIR]
 #   QEMU_MAC_DIR   directory with a self-contained qemu-system-aarch64,
@@ -75,15 +77,17 @@ rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.dmg"
 ( cd "$STAGE" && tar -czf "$DIST/$NAME.tar.gz" "$NAME" )
 echo "built $DIST/$NAME.tar.gz"
 
-# A real compressed DMG needs hdiutil, i.e. a Mac. On Linux no
-# maintained HFS+ writer exists (see the header), so the tar.gz above
-# is the artifact; on a Mac, wrap the same payload:
+# A compressed DMG: hdiutil on macOS; on Linux tools/make-dmg.sh writes
+# the same UDIF container via libdmg-hfsplus and verifies it by
+# round-trip (fsck + extract + diff against the payload).
 if command -v hdiutil >/dev/null; then
     hdiutil create -srcfolder "$STAGE/$NAME" -volname "ClapARMBridge" \
         -ov -format UDZO "$DIST/$NAME.dmg" >/dev/null
     echo "built $DIST/$NAME.dmg"
+elif command -v mkfs.hfsplus >/dev/null; then
+    tools/make-dmg.sh "$STAGE/$NAME" "$DIST/$NAME.dmg" ClapARMBridge
 else
-    echo "note: no hdiutil (not on macOS) -- skipping the .dmg; on a Mac run:"
-    echo "  hdiutil create -srcfolder <payload-dir> -volname ClapARMBridge -format UDZO $NAME.dmg"
+    echo "note: no hdiutil and no mkfs.hfsplus -- skipping the .dmg"
+    echo "  (Linux: install hfsplus-tools on Fedora; tools/make-dmg.sh builds the rest)"
 fi
-tar -tzf "$DIST/$NAME.tar.gz" | head -8
+tar -tzf "$DIST/$NAME.tar.gz" | head -8 || true  # SIGPIPE from head is not a failure

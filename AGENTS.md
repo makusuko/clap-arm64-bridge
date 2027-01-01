@@ -50,7 +50,8 @@ shared memory between them. See README.md for the architecture.
   the wrapper's config file). `./build.sh validate` runs clap-validator
   when available. CI (`.github/workflows/ci.yml`) runs build + test + real
   in bookworm plus a `windows` job (MinGW build, Wine transport test, zip
-  packaging).
+  packaging) and a `macos-dmg` job (Fedora container: DMG creation via
+  libdmg-hfsplus; bookworm has no mkfs.hfsplus, so the test skips there).
 - System-VM tests: `tools/build-guest-image.sh [OUTDIR]` builds the guest
   image (default `build/guest-image/`; downloads the Debian arm64 kernel
   over HTTPS with a pinned sha256: override both via CAB_KERNEL_DEB_URL /
@@ -363,7 +364,15 @@ shared memory between them. See README.md for the architecture.
 - macOS: `./build.sh macos` cross-builds the front-end with **zig**
   (x86_64-macos + aarch64-macos slices, `llvm-lipo` -> universal2) into
   `build/macos/clap-arm64-bridge.clap` (Contents/MacOS binary +
-  Contents/Info.plist) plus a universal2 clap_host_test. The `__APPLE__`
+  Contents/Info.plist) plus a universal2 clap_host_test. Builds strip at
+  link time (`-Wl,-s`): the symbol table (which embeds builder
+  home/cache/install paths) is removed before zig ad-hoc signs the
+  arm64 slice, so the signature covers the final bytes (verified: no
+  builder strings in the artifacts; the arm64 slice keeps
+  LC_CODE_SIGNATURE). Zig caches live in gitignored build/.zig-cache
+  (persistent, warm). Residual risk, unverified without a Mac: whether
+  llvm-lipo preserves signature validity in the universal binary; if a
+  real Mac rejects it, re-sign ad hoc after lipo (rcodesign). The `__APPLE__`
   path in clap_entry.cpp launches qemu with the RAM-backed transport
   (`-machine virt,accel=hvf:tcg,memory-backend=mem`, `-cpu max`, per-instance
   mkdtemp dir with guestram.bin + ctl share, removed via removeVmTemp when
@@ -376,9 +385,17 @@ shared memory between them. See README.md for the architecture.
   to the bundle-level `<Name>.clap.conf` config file when the host passes the
   Mach-O path inside the bundle. `packaging/build-macos-pkg.sh` ships
   payload + tar.gz + install.command everywhere and a .dmg via hdiutil
-  only on a Mac (no working HFS+ writer on Linux: libdmg-hfsplus
-  segfaults, Debian hp* tools cannot read modern volumes; Darling's
-  hdiutil is a stub with attach/detach only, no create). Tests:
+  on a Mac or via `tools/make-dmg.sh` on Linux (mkfs.hfsplus +
+  libdmg-hfsplus, pinned by `tools/build-libdmg.sh` with
+  CAB_LIBDMG_URL/CAB_LIBDMG_SHA256 overrides; zlib/UDZO block type;
+  every image round-trip-verified: fsck + dmg extract + extractall +
+  diff of content and modes; `-s fail` rejects payload symlinks).
+  Test: `tests/macos-dmg-test.sh` (wired into `./build.sh test`,
+  skips without mkfs.hfsplus/libdmg; CAB_DMG_TEST_REQUIRED=1 turns
+  skips into failures, set by the CI macos-dmg job). Note: with
+  mkfs.hfsplus present, `./build.sh test` downloads and builds
+  libdmg-hfsplus on first run (network; cached in build/libdmg), the
+  only network touch outside `./build.sh real`). Tests:
   `tests/darling-frontend-test.sh` (full macOS stack under Darling:
   installer + installed bundle + VM + plug-in),
   `python3 tests/cab-manager-mac-test.py` and

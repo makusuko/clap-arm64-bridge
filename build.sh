@@ -217,6 +217,8 @@ EOF
     if [ "$(uname -s)" = "Linux" ]; then
         echo "== load-time runtime staleness check =="
         tests/runtime-autorefresh-test.sh
+        echo "== macOS DMG creation (libdmg-hfsplus, skips without tools) =="
+        tests/macos-dmg-test.sh
     fi
     if [ -x build/armv7/bridge_armv7 ] && command -v "$QEMU_ARM" >/dev/null; then
         echo "== armv7 bridge end-to-end test (qemu-arm) =="
@@ -344,13 +346,25 @@ build_macos() {
     rm -rf "$out"
     mkdir -p "$out"
     echo "== macOS side (zig cross-build, universal2) =="
+    # Persistent zig caches inside gitignored build/: a fresh mktemp
+    # cache forced a cold libc++ rebuild on every run. The default
+    # ~/.cache/zig paths would embed the builder's home in symbol
+    # tables; the in-tree location cannot leak either, because the
+    # link-time strip below removes the symbol table (verified: no
+    # builder strings in the artifacts).
+    export ZIG_LOCAL_CACHE_DIR="$PWD/build/.zig-cache/local"
+    export ZIG_GLOBAL_CACHE_DIR="$PWD/build/.zig-cache/global"
     local slice
     for slice in x86_64-macos aarch64-macos; do
-        "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 -fPIC -dynamiclib \
+        # -Wl,-s strips at link time: the symbol table (embedding
+        # builder paths) is gone before zig ad-hoc signs the arm64
+        # slice, so the signature covers the final bytes. Stripping
+        # after lipo would invalidate that signature.
+        "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 -fPIC -dynamiclib -Wl,-s \
             -Iinclude -Isrc/host -Ivendor/clap/include \
             -o "$out/front-$slice.dylib" \
             src/host/clap_entry.cpp src/host/bridge_instance.cpp
-        "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 \
+        "$zig" c++ -target "$slice" -O2 -Wall -Wextra -std=c++17 -Wl,-s \
             -Ivendor/clap/include \
             -o "$out/clap_host_test-$slice" tests/clap_host_test.cpp
     done
