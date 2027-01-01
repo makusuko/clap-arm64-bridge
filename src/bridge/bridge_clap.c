@@ -158,9 +158,11 @@ static const void* CLAP_ABI hostGetExtension(const clap_host_t* host, const char
     return NULL;
 }
 
+/* Host version the guest reports to the plug-in; keep in sync with
+ * BRIDGE_VERSION in src/host/clap_entry.cpp and packaging VERSION. */
 static const clap_host_t clapHost = {
     CLAP_VERSION, NULL,
-    "clap-arm64-bridge", "clap-arm64-bridge", "", "0.6.0",
+    "clap-arm64-bridge", "clap-arm64-bridge", "", "0.7.0",
     hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback
 };
 
@@ -836,6 +838,7 @@ int clap_describe(void* library, const char* path)
         printf("name: %s\n", d->name ? d->name : "");
         printf("vendor: %s\n", d->vendor ? d->vendor : "");
         printf("version: %s\n", d->version ? d->version : "");
+        printf("description: %s\n", d->description ? d->description : "");
         if (d->features)
             for (const char* const* feat = d->features; *feat; feat++)
                 printf("feature: %s\n", *feat);

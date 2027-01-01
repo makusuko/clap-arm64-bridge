@@ -3,7 +3,7 @@
 # clap-arm64-bridge -- run aarch64 VST2 and CLAP plug-ins on a foreign-arch host.
 #
 # cab-manager CLAP payload test: installs an aarch64 CLAP plug-in from a
-# local file:// catalog into a temp root and checks the sidecar (clap_id
+# local file:// catalog into a temp root and checks the config file (clap_id
 # key, no uid key), the registry entry (format/clap_id) and the list
 # output. Nothing touches the real home directory. Run:
 #   python3 tests/cab-manager-clap-test.py
@@ -128,7 +128,7 @@ def run(root):
     if r.returncode != 0:
         return
 
-    # Sidecar: clap_id key, payload path, no uid key.
+    # Config: clap_id key, payload path, no uid key.
     reg_path = None
     for p in root.rglob("installed.json"):
         reg_path = p
@@ -141,13 +141,13 @@ def run(root):
     check(entry.get("clap_id") == "com.example.testclap", "registry clap_id")
     check(entry.get("uid") == "", "registry uid empty for CLAP payloads")
     conf = Path(entry.get("conf", ""))
-    check(conf.exists(), "sidecar exists")
+    check(conf.exists(), "config file exists")
     if conf.exists():
         text = conf.read_text()
-        check("clap_id = com.example.testclap" in text, "sidecar clap_id key")
-        check("uid = " not in text, "sidecar has no uid key")
+        check("clap_id = com.example.testclap" in text, "config clap_id key")
+        check("uid = " not in text, "config file has no uid key")
         check("plugin = " in text and text.split("plugin = ")[1].splitlines()[0].endswith("testclap.clap"),
-              "sidecar plugin points at the .clap payload")
+              "config file plugin key points at the .clap payload")
     clap_dest = Path(entry.get("clap", ""))
     check(clap_dest.exists(), "wrapper .clap installed")
     payload = Path(entry.get("so", ""))

@@ -318,11 +318,12 @@ static int cmdGetState(void)
     return 0;
 }
 
-/* --describe PLUGIN: print the plug-in's format and identity, then
- * exit. Used by the tests and for manual inspection; cab-manager
- * verifies payload formats by scanning the ELF symbol table instead
- * (it must also work on hosts without qemu-user). No shared memory
- * involved. */
+/* --describe PLUGIN: print the plug-in's format, identity and
+ * description, then exit. Used by the tests, for manual inspection, and
+ * by cab-manager at install time on Linux to fill the config file's
+ * description key (opt-out: CAB_DESCRIBE=0; format verification itself
+ * scans the ELF symbol table instead, so it also works on hosts without
+ * qemu-user). No shared memory involved. */
 static int describePlugin(const char* path)
 {
     void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -338,10 +339,25 @@ static int describePlugin(const char* path)
         if (entryPt) {
             Vst2Effect* e = entryPt(hostCallback);
             if (e && e->magic == VST2_MAGIC) {
-                char name[64] = { 0 };
+                char name[64] = { 0 }, product[64] = { 0 }, vendor[64] = { 0 };
                 e->dispatcher(e, VST2_OP_OPEN, 0, 0, NULL, 0.0f);
                 e->dispatcher(e, VST2_OP_GET_EFFECT_NAME, 0, 0, name, 0.0f);
-                printf("format: vst2\nuid: %08x\nname: %s\n", (uint32_t)e->uniqueId, name);
+                /* VST2 has no description field; the product string is
+                 * the plug-in's own descriptive text, but it is often the
+                 * suite or vendor product ("MPC Plugins"), which carries
+                 * less information than the kind fallback: print it only
+                 * when it differs from both the effect name and the
+                 * vendor string. */
+                e->dispatcher(e, VST2_OP_GET_PRODUCT_STRING, 0, 0, product, 0.0f);
+                e->dispatcher(e, VST2_OP_GET_VENDOR_STRING, 0, 0, vendor, 0.0f);
+                name[sizeof name - 1] = 0;   /* a plug-in writing a full
+                 * buffer without a terminator must not overread the stack */
+                product[sizeof product - 1] = 0;
+                vendor[sizeof vendor - 1] = 0;
+                const char* desc = (strcmp(product, name) && strcmp(product, vendor))
+                    ? product : "";
+                printf("format: vst2\nuid: %08x\nname: %s\ndescription: %s\n",
+                       (uint32_t)e->uniqueId, name, desc);
                 e->dispatcher(e, VST2_OP_CLOSE, 0, 0, NULL, 0.0f);
                 rc = 0;
             }

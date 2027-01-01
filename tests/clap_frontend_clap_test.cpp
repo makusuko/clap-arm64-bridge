@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <string>
 #include <vector>
 
 static int failures = 0;
@@ -131,6 +132,36 @@ int main(int argc, char** argv)
     /* CAB_CLAP_ID must pass through verbatim as the front-end id. */
     const char* wantId = getenv("CAB_CLAP_ID");
     check(desc && wantId && strcmp(desc->id, wantId) == 0, "descriptor id == CAB_CLAP_ID");
+    /* The description carries the [arm64] marker as a prefix: the guest's
+     * own description (CAB_DESCRIPTION) wins, then the generic fallback
+     * with the catalog kind (CAB_TYPE), then the bridge itself. The id
+     * and display name stay 1:1; no project format resolves by
+     * description. Expectations build from the CAB_* inputs, never from
+     * the descriptor under test; the version comes from CAB_BRIDGE_VERSION
+     * (build.sh reads it from packaging), so a wrong BRIDGE_VERSION fails.
+     * When both CAB_DESCRIPTION and CAB_TYPE are set, the description must
+     * win (tier precedence). */
+    check(desc && desc->name, "descriptor name present");
+    if (desc && desc->name) {
+        const char* own = getenv("CAB_DESCRIPTION");
+        const char* kind = getenv("CAB_TYPE");
+        const char* nameEnv = getenv("CAB_NAME");
+        const char* ver = getenv("CAB_BRIDGE_VERSION");
+        const std::string base = nameEnv && *nameEnv ? nameEnv : "clap-arm64-bridge";
+        /* Mirrors the front-end: the bridge's own name is dropped from
+         * the generic tiers. */
+        const std::string namePrefix = base == "clap-arm64-bridge" ? "" : base + ", ";
+        std::string want;
+        if (own && *own)
+            want = std::string("[arm64] ") + own;
+        else if (kind && *kind)
+            want = std::string("[arm64] ") + namePrefix + "bridged, " + kind;
+        else
+            want = std::string("[arm64] ") + namePrefix + "bridged by clap-arm64-bridge "
+                + (ver ? ver : "");
+        check(desc->description && want == desc->description,
+              "descriptor description carries the [arm64] marker");
+    }
     if (desc)
         printf("     id=%s name=%s\n", desc->id, desc->name);
 

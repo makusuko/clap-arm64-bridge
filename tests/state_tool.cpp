@@ -15,7 +15,7 @@
  *
  * Exit codes: 0 ok, 1 failure, 2 usage, 3 plug-in has no clap.state.
  *
- * The plug-in is configured through its sidecar (<name>.clap.conf) or the
+ * The plug-in is configured through its config file (<name>.clap.conf) or the
  * CAB_* environment variables, exactly like in a DAW. */
 #include <clap/clap.h>
 #include <clap/ext/params.h>

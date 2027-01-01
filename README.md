@@ -159,7 +159,7 @@ through mode:
   extension get a guest-synthesized parameter dump, so save/load always
   works. CLAP guests have no programs: presets travel as DAW state.
 - **Identity**: a CLAP payload keeps its own CLAP id verbatim as the
-  front-end id (sidecar key `clap_id`, written by cab-manager from the
+  front-end id (config key `clap_id`, written by cab-manager from the
   catalog/release manifest), so projects transfer with the exact identity.
 - Lifecycle maps 1:1 (`activate`/`start_processing`/`reset`/...), latency
   and tail extensions pass through, note input ports are mirrored from the
@@ -237,10 +237,10 @@ they were built with, on any host with qemu-user.
   installed universal2 bundle loads from its bundle path, and the
   front-end launches qemu and drives the plug-in (params, audio, state).
 - `python3 tests/cab-manager-mac-test.py`: the cab-manager macOS layout
-  and install branches (bundle wrappers, sidecars, runtime provisioning)
+  and install branches (bundle wrappers, config files, runtime provisioning)
   under a temp root.
 - `python3 tests/cab-manager-clap-test.py`: the cab-manager CLAP payload
-  branch (local file:// catalog with an `assets.clap` zip, sidecar
+  branch (local file:// catalog with an `assets.clap` zip, config file
   `clap_id`, registry format, list/remove) under a temp root.
 - `./build.sh test` also runs the **CLAP guest** suite: `test_host_clap`
   (bridge level, memfd + polling transports) and
@@ -317,7 +317,7 @@ guest image, cab-manager and an `install.bat`. On the Windows machine:
    builds such as qemu.weilnetz.de/w64 lack the required features, see
    Known limitations).
 2. `cab-manager.bat install <plugin-id>`: installs per-plug-in
-   front-ends + sidecars into `%LOCALAPPDATA%\Programs\Common\CLAP`
+   front-ends + config files into `%LOCALAPPDATA%\Programs\Common\CLAP`
    (needs Python 3 with the py launcher). All cab-manager commands work
    on Windows; everything per-user lives under
    `%LOCALAPPDATA%\ClapARMBridge` (runtime, plugins, cache, registry).
@@ -346,7 +346,7 @@ an `install.command`. On the Mac:
    only on Macs with Homebrew at the same prefix.
 2. `"$HOME/Library/Application Support/ClapARMBridge/cab-manager"
    install <plugin-id>` (quote the path: it contains a space),
-   installs per-plug-in wrapper **bundles** + sidecars into
+   installs per-plug-in wrapper **bundles** + config files into
    `~/Library/Audio/Plug-Ins/CLAP`.
 3. Rescan the DAW's plug-in list. Unsigned build: Gatekeeper may warn
    on first load (right-click > Open).
@@ -373,7 +373,7 @@ catalog and yabridgectl-style install/update:
 `list` shows each installed plug-in's **source**: `openmpc` (installed from
 the Open MPC catalog), `local file` (installed from a `--catalog file://...`
 catalog), or `manual` (a front-end in `~/.clap` that cab-manager did not
-install: its sidecar conf is read for name/uid when present). Legacy
+install: its config file is read for name/uid when present). Legacy
 installs without a recorded source are inferred from catalog membership.
 
 On the first `install`/`update`, the runtime (bridge, aarch64 sysroot,
@@ -388,7 +388,7 @@ How an install works: the manager reads the catalog
 with an `aarch64` asset, downloads the release zip, verifies its sha256,
 unpacks the **whole plug-in folder** (engines find their data next to the
 `.so`), and registers a per-plug-in front-end in `~/.clap`: a copy of
-`clap-arm64-bridge.clap` plus a `<name>.clap.conf` sidecar. The CLAP plug-in
+`clap-arm64-bridge.clap` plus a `<name>.clap.conf` file. The CLAP plug-in
 id carries the plug-in's **real VST2 uid** from the aarch64 build's manifest
 (e.g. `dev.clap-arm64-bridge.4772496e` for Grit In), so the host plug-in
 keeps the MPC plug-in's identity and projects transfer. Rescan the DAW's
@@ -396,7 +396,7 @@ plug-in list after installing.
 
 CLAP payloads install the same way from catalogs whose version carries an
 `assets.clap` zip (an aarch64 `.clap` inside) plus a `clap_id` (the plug-in's
-own CLAP id, in the release manifest or the catalog version); the sidecar
+own CLAP id, in the release manifest or the catalog version); the config file
 gets `clap_id = ...` instead of `uid = ...` and the front-end id is that CLAP
 id verbatim. A version shipping both assets installs the VST2 one. Local
 catalogs (`--catalog file://...`) work for CLAP payloads too.
@@ -432,6 +432,50 @@ when it has no state extension), parameter ids and values are the plug-in's
 real ones on both sides, and the front-end id is the plug-in's own CLAP id,
 so a project saved on the host references the same identity the MPC-side
 CLAP host uses.
+
+### Identity and markers in the DAW
+
+The CLAP descriptor `id` is the project identity and never carries a marker:
+CLAP guests keep their own id verbatim, VST2 guests embed the device
+uniqueId. The display name and the file names also stay 1:1 with the
+device, on purpose: `.flp` matches plug-ins by name (no stable id exists),
+and `.dawproject` imports synthesize the plug-in path from the device name,
+so a name marker would break project resolution in both directions.
+
+The marker lives in the `description`, which no project format resolves by.
+Tiers, first match wins:
+
+1. The guest's own description (config file `description` key). cab-manager
+   extracts it at install time by running `bridge_aarch64 --describe`
+   under qemu-user against the freshly extracted release zip (Linux only,
+   needs `qemu-aarch64` on PATH; Windows/macOS and qemu-less hosts never
+   get this tier). The front-end descriptor is static, so a live guest
+   query cannot work. A description equal to the plug-in name is dropped
+   (the kind tier carries more information). Trust note: this runs the
+   payload briefly as the user at install time, like loading it in a DAW;
+   opt out with `CAB_DESCRIBE=0`.
+2. The catalog kind (config file `type` key): `[arm64] <name>, bridged, <kind>`.
+3. The bridge itself: `[arm64] <name>, bridged by clap-arm64-bridge <version>`.
+
+```
+[arm64] Polyphonic synth with two oscillators and a filter
+[arm64] Shhhhh, bridged, effect
+[arm64] Some Plug-in, bridged by clap-arm64-bridge 0.7.0
+```
+
+A plug-in whose factory is empty in the shipped zip (melodee-modules
+before any `.mmod` module exists) yields no descriptor to read at install
+time, so it gets tier 2; the description is extracted from the release
+zip, not from the installed folder, so later module installs do not
+change it. Config files written by 0.6.0 lack the `type`/`description`
+keys and show tier 3 until refreshed: run `cab-manager update --force`
+(or reinstall) after upgrading.
+
+`vendor` is fixed `clap-arm64-bridge` as well, so DAW vendor grouping
+separates bridged plug-ins. `.als` sets reference VST2 uniqueIds and VST3
+class ids, not names, but Ableton Live hosts no CLAP plug-ins, so bridged
+plug-ins would need a VST3 front-end (not implemented) for `.als`
+transfer regardless of markers.
 
 ### Manual path: environment variables
 

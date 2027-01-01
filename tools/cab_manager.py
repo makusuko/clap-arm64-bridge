@@ -33,9 +33,11 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.request
 import zipfile
 from contextlib import contextmanager
@@ -71,11 +73,11 @@ def platform_layout(platform, root=None, env=None):
     posix:  ~/.clap, ~/.local/share/clap-arm64-bridge (runtime files, plugins/,
             installed.json), ~/.cache/clap-arm64-bridge, ~/.cab-manager.lock
     nt:     %LOCALAPPDATA%\\Programs\\Common\\CLAP (the .clap wrappers + .conf
-            sidecars), and everything else under %LOCALAPPDATA%\\ClapARMBridge:
+            config files), and everything else under %LOCALAPPDATA%\\ClapARMBridge:
             runtime\\, plugins\\<id>\\, installed.json, .cab-manager.lock, cache\\
             (LOCALAPPDATA falls back to ~/AppData/Local when unset).
     mac:    ~/Library/Audio/Plug-Ins/CLAP (the .clap wrapper bundles + .conf
-            sidecars), everything else under
+            config files), everything else under
             ~/Library/Application Support/ClapARMBridge (runtime/, plugins/,
             installed.json, cache/, .cab-manager.lock).
     """
@@ -180,7 +182,7 @@ class Paths:
     def save_registry(self, reg):
         self.registry_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.registry_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(reg, indent=2) + "\n")
+        tmp.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, self.registry_file)
 
 
@@ -332,7 +334,7 @@ def validate_catalog(catalog):
             clap_id = v.get("clap_id")
             if clap_id is not None and (not isinstance(clap_id, str) or not clap_id
                                          or len(clap_id) > 255
-                                         or any(ord(c) < 32 for c in clap_id)):
+                                         or any(ord(c) < 32 for c in clap_id) or "#" in clap_id):
                 fail(f"unsafe clap_id in catalog: {clap_id!r}")
             for dep in v.get("depends", []):
                 d = dep if isinstance(dep, str) else dep.get("id", "")
@@ -571,6 +573,93 @@ def payload_format(path):
         return None
 
 
+def _describe_opt_out():
+    """CAB_DESCRIBE parsing: '0/no/false/off' (any case) skips the
+    install-time payload run. Under root it also skips unless explicitly
+    enabled ('1/yes/true/on'), because the payload would run as root."""
+    v = os.environ.get("CAB_DESCRIBE", "")
+    if v.strip().lower() in ("0", "no", "false", "off"):
+        return True
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return v.strip().lower() not in ("1", "yes", "true", "on")
+    return False
+
+
+def _valid_description(val):
+    """True when val may reach a config file line: length cap, no '#'
+    (loadConfig truncates lines at '#'), printable (no control chars, DEL,
+    C1) and no invisible/formatting characters (bidi overrides, zero-width,
+    line/paragraph separators) that could spoof the DAW display."""
+    if not val or len(val) > 255 or "#" in val:
+        return False
+    for c in val:
+        o = ord(c)
+        if o < 32 or 0x7f <= o <= 0x9f:
+            return False
+        if o >= 0xa0 and unicodedata.category(c) in ("Cf", "Zl", "Zp", "Co", "Cs"):
+            return False
+    return True
+
+
+def describe_payload(paths, payload):
+    """The payload's own descriptions, via bridge_aarch64 --describe under
+    qemu-user: a list of (id, raw description) pairs, one per descriptor
+    the guest prints (VST2 prints one record with an empty id); invalid
+    values are kept raw so the caller can tell 'empty' from "another
+    plug-in's". Linux only ([] on Windows/macOS, when qemu-user or the
+    runtime is missing, the run fails, or CAB_DESCRIBE opts out; the skip
+    reason is reported with info()). NOTE the trust change: install
+    executes the payload briefly (dlopen constructors, entry point) as
+    the user, like loading it in a DAW; opt out with CAB_DESCRIBE=0.
+    The run is hardened: stdin closed, minimal environment, cwd the
+    payload's folder, own session (killed as a group on timeout),
+    utf-8 decoding with replacement. Python 3.6 compatible (no
+    capture_output/text kwargs)."""
+    if paths.is_windows or paths.is_mac:
+        return []
+    if _describe_opt_out():
+        info("describe: skipped (CAB_DESCRIBE opt-out or root)")
+        return []
+    qemu = shutil.which("qemu-aarch64")
+    bridge = paths.runtime_dir / "bridge_aarch64"
+    sysroot = paths.runtime_dir / "sysroot"
+    if not qemu or not bridge.exists() or not sysroot.exists():
+        info("describe: skipped (qemu-aarch64 or runtime missing)")
+        return []
+    env = {"PATH": os.environ.get("PATH", "")}
+    try:
+        proc = subprocess.Popen(
+            [qemu, "-L", str(sysroot), str(bridge), "--describe", str(payload)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, cwd=str(payload.parent), env=env,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            start_new_session=True)
+    except OSError as e:
+        info(f"describe: cannot run qemu-user: {e}")
+        return []
+    try:
+        out, _ = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            pass
+        proc.communicate()
+        info("describe: timed out after 60 s")
+        return []
+    if proc.returncode != 0:
+        info(f"describe: guest exited with status {proc.returncode}")
+        return []
+    records = []
+    cur_id = ""
+    for line in out.splitlines():
+        if line.startswith("id:"):
+            cur_id = line[len("id:"):].strip()
+        elif line.startswith("description:"):
+            records.append((cur_id, line[len("description:"):].strip()))
+    return records
+
+
 # ---------------------------------------------------------------- runtime
 
 def default_runtime_src(platform=None):
@@ -797,13 +886,17 @@ def select_version(selected, pid, ver_str, requested_by):
     return True
 
 
-def stage_frontend(paths, reg, plugin, version, so_dest, uid, clap_id=""):
-    """Stage the CLAP front-end copy and its sidecar config as .new files
+def stage_frontend(paths, reg, plugin, version, so_dest, uid, clap_id="",
+                   description="", kind=""):
+    """Stage the CLAP front-end copy and its config file as .new files
     next to their destinations, without touching the installed files; the
     caller commits them together with the payload folder. The CLAP id
     carries the plug-in's real VST2 uid (VST2 payloads) or its own CLAP
     id verbatim (CLAP payloads), so the host plug-in keeps the MPC
-    plug-in's identity. Returns (clap_dest, conf, ops)."""
+    plug-in's identity. description is the guest's own description
+    (bridge_aarch64 --describe at install time) and kind the catalog
+    kind; both feed the front-end's description marker. Returns
+    (clap_dest, conf, ops)."""
     ensure_runtime(paths)
     paths.clap_dir.mkdir(parents=True, exist_ok=True)
     entry = reg["plugins"].get(plugin["id"], {})
@@ -827,7 +920,7 @@ def stage_frontend(paths, reg, plugin, version, so_dest, uid, clap_id=""):
         else:
             shutil.copy2(fe_src, fe_stage)
         lines = [
-            f"# clap-arm64-bridge sidecar for {plugin.get('name', plugin['id'])} {version.get('version', '')}",
+            f"# clap-arm64-bridge config for {plugin.get('name', plugin['id'])} {version.get('version', '')}",
             f"plugin = {so_dest}",
         ]
         if paths.is_windows or paths.is_mac:
@@ -852,7 +945,12 @@ def stage_frontend(paths, reg, plugin, version, so_dest, uid, clap_id=""):
             lines.append(f"clap_id = {clap_id}")
         lines.append(f"id = {plugin['id']}")
         lines.append(f"name = {plugin.get('name', plugin['id'])}")
-        conf_stage.write_text("\n".join(lines) + "\n")
+        if kind:
+            lines.append(f"type = {kind}")
+        if description:
+            # Validated by describe_payload: printable, no '#', <= 255 chars.
+            lines.append(f"description = {description}")
+        conf_stage.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except BaseException:
         for p in (fe_stage, conf_stage):
             if lexists(p):
@@ -949,23 +1047,23 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
         clap_id = ""
         if clap:
             payload = find_clap(Path(td), manifest)
-            # The sidecar clap_id must be the plug-in's own CLAP id: the
+            # The config file's clap_id must be the plug-in's own CLAP id: the
             # release manifest first, the catalog version as fallback.
             clap_id = str(manifest.get("clap_id") or version.get("clap_id") or "")
             if (not clap_id or len(clap_id) > 255
-                    or any(ord(c) < 32 for c in clap_id)):
+                    or any(ord(c) < 32 for c in clap_id) or "#" in clap_id):
                 fail(f"{pid}: no valid clap_id in the release manifest; "
                      "host/MPC plug-in identity would not match")
         else:
             payload = find_so(Path(td), manifest)
-            # The sidecar uid must be the plug-in's real VST2 uniqueId (hex):
+            # The config file's uid must be the plug-in's real VST2 uniqueId (hex):
             # the release manifest first, the catalog manifest as fallback.
             uid = str(manifest.get("uid") or version.get("manifest", {}).get("uid") or "")
             if not re.fullmatch(r"[0-9a-fA-F]{1,8}", uid):
                 fail(f"{pid}: no valid VST2 uid in the release manifest; "
                      "host/MPC plug-in identity would not match")
         # Verify the payload really is the format the catalog asset
-        # claims (the sidecar identity derives from it).
+        # claims (the identity in the config file derives from it).
         fmt = payload_format(payload)
         want_fmt = "clap" if clap else "vst2"
         if fmt and fmt != want_fmt:
@@ -979,7 +1077,7 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
         for d in (staging, backup):
             if lexists(d):
                 remove_path(d)
-        # Stage the payload, the front-end copy and the sidecar, then
+        # Stage the payload, the front-end copy and the config file, then
         # commit all of them plus the registry entry as one transaction:
         # on any failure the previous install is restored whole, and a
         # failed first install removes every file that was created.
@@ -987,8 +1085,33 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
         committed = []
         try:
             shutil.copytree(payload.parent, staging / payload.parent.name)
+            # The guest's own description for the config file (the front-end
+            # descriptor is static, so it cannot query the guest live).
+            # cmd_install/cmd_update already ensured the runtime.
+            records = describe_payload(paths, payload)
+            description = ""
+            if records:
+                ids = [i for i, _ in records]
+                if clap_id and clap_id in ids:
+                    # A matching descriptor exists: use only its record,
+                    # validated; an invalid one means no description, never
+                    # another plug-in's.
+                    raw = [v for i, v in records if i == clap_id][0]
+                    description = raw if _valid_description(raw) else ""
+                elif not clap_id or clap_id not in ids:
+                    # No id match (VST2's empty id, or a catalog clap_id the
+                    # guest does not print): first valid record; the bridge
+                    # hosts the bundle's first descriptor anyway.
+                    description = next((v for _, v in records
+                                        if _valid_description(v)), "")
+            if (description
+                    and description.casefold() == (plugin.get("name") or "").casefold()):
+                # The product string often just repeats the name; the kind
+                # fallback carries more information.
+                description = ""
             clap_dest, conf, fe_ops = stage_frontend(paths, reg, plugin, version,
-                                                     payload_dest, uid, clap_id)
+                                                     payload_dest, uid, clap_id,
+                                                     description, plugin.get("kind", ""))
             ops.extend(fe_ops)
             for staged, dest, bk in ops:
                 committed.append(swap_staged(staged, dest, bk))
@@ -1202,7 +1325,7 @@ def cmd_list(paths, catalog, args):
                 pass
         lines.append(line)
     # Front-ends in the CLAP dir that cab-manager did not install (manual
-    # copies, hand-written sidecars, other tools).
+    # copies, hand-written config files, other tools).
     if paths.clap_dir.is_dir():
         for clap in sorted(paths.clap_dir.glob("*.clap")):
             if str(clap) in managed:
@@ -1343,7 +1466,7 @@ def main(argv=None):
                     help="do not fetch the catalog (no update hints, no source inference)")
 
     sp = sub.add_parser("remove", help="remove installed plug-ins", formatter_class=fmt,
-                        description="Remove installed plug-ins: front-end, sidecar conf, "
+                        description="Remove installed plug-ins: front-end, config file, "
                                     "plug-in files and registry entry.",
                         epilog="example:\n  cab-manager remove tr-6w6")
     sp.add_argument("plugins", nargs="+", help="plug-in ids to remove")

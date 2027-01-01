@@ -49,7 +49,7 @@ for pid in "${PLUGINS[@]}"; do
 done
 
 # Local fixture catalogs (CLAP payloads): install, then stage payload-extra
-# beside the payload each sidecar names. Convention: one plug-in per
+# beside the payload each config file names. Convention: one plug-in per
 # fixture directory, its catalog id equal to the directory name.
 for dir in tests/fixtures/*/; do
     [ -f "$dir/catalog.json" ] || continue
@@ -78,10 +78,11 @@ for conf in "$ROOT"/.clap/*.clap.conf; do
     (cd "$extra" && tar cf - .) | (cd "$(dirname "$payload")" && tar xf -)
 done
 
-# Sidecar confs must rule: no CAB_* overrides leaking from the environment.
+# Config files must rule: no CAB_* overrides leaking from the environment.
 run_clean() {
     env -u CAB_PLUGIN -u CAB_QEMU -u CAB_SYSROOT -u CAB_BRIDGE \
-        -u CAB_UID -u CAB_ID -u CAB_NAME -u CAB_RUNTIME -u CAB_CLAP_ID "$@"
+        -u CAB_UID -u CAB_ID -u CAB_NAME -u CAB_RUNTIME -u CAB_CLAP_ID \
+        -u CAB_TYPE -u CAB_DESCRIPTION "$@"
 }
 
 echo "== host smoke test + params + state round trip =="

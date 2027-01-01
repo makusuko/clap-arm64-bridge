@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: LGPL-3.0-or-later
-.TH CLAP-ARM64-BRIDGE 7 "2026-12-30" "clap-arm64-bridge 0.6.0" "Miscellaneous"
+.TH CLAP-ARM64-BRIDGE 7 "2027-01-01" "clap-arm64-bridge 0.7.0" "Miscellaneous"
 .SH NAME
 clap-arm64-bridge \- run aarch64 VST2 and CLAP plug-ins on x86_64 Linux hosts
 .SH DESCRIPTION
@@ -19,9 +19,11 @@ from the Open MPC catalog into
 .IR ~/.clap .
 Each install is a copy of the front-end plus a
 .I <name>.clap.conf
-sidecar (plugin/bridge/sysroot/qemu/uid/clap_id/id/name). The CLAP plug-in
+Keys: plugin, bridge, sysroot, qemu (always); uid or clap_id,
+id, name, type, description, runtime (as applicable; runtime is written
+on Windows/macOS). The CLAP plug-in
 id carries the plug-in's real VST2 uid (VST2 payloads) or its own CLAP id
-verbatim (CLAP payloads, sidecar key clap_id), so host and MPC identities
+verbatim (CLAP payloads, config key clap_id), so host and MPC identities
 match and project state transfers: for plug-ins with VST2 chunk support
 the clap.state blob is the plug-in's raw VST2 chunk, byte-identical on
 host and MPC. Chunk-less VST2 plug-ins fall back to a bridge-specific
@@ -29,6 +31,22 @@ parameter/program blob (marked with a CABP magic), which is host-only
 and not MPC-transferable. CLAP payloads keep their own parameter ids,
 ranges, note ids and state blobs; the guest synthesizes a parameter dump
 when a CLAP plug-in has no clap.state extension.
+.PP
+The descriptor description carries the bridge marker as a prefix,
+"[arm64] ", with three tiers, first match wins: the guest's own
+description (config key description, extracted by cab-manager at install
+time with bridge_aarch64 --describe under qemu-user, Linux only, opt-out
+CAB_DESCRIBE=0; dropped when equal to the plug-in name; the descriptor
+is static, so a live guest query cannot work), then "[arm64] <name>,
+bridged, <kind>" (config key type, the catalog kind), then "[arm64]
+<name>, bridged by clap-arm64-bridge <version>". The id, the display
+name and the file names stay 1:1 with the device: .flp matches plug-ins
+by name and .dawproject imports synthesize the plug-in path from the
+device name, so a name marker would break project resolution; no project
+format resolves by description. Ableton Live sets reference VST2
+uniqueIds and VST3 class ids, not names, but Live hosts no CLAP
+plug-ins, so bridged plug-ins would need a VST3 front-end (not
+implemented) for .als transfer.
 .PP
 The guest detects the format by entry symbol (clap_entry vs
 VSTPluginMain). CLAP guests are limited to the first plug-in of a
@@ -40,7 +58,7 @@ only (no note outputs, no plug-in to host events), and no GUI.
 Packaged runtime: front-end, bridge_aarch64, aarch64 sysroot.
 .TP
 .I ~/.clap/
-Installed per-plug-in front-ends and sidecars.
+Installed per-plug-in front-ends and config files.
 .TP
 .I ~/.local/share/clap-arm64-bridge/
 Per-user runtime copy, plug-in folders, registry.

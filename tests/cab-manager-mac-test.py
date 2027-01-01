@@ -80,11 +80,11 @@ def run(root):
     check(clap_dest.parent == p.clap_dir, "mac wrapper lands in the CLAP folder")
     check((clap_dest / "Contents" / "MacOS" / "clap-arm64-bridge").exists(),
           "mac wrapper bundle binary copied")
-    check(conf == Path(str(clap_dest) + ".conf"), "mac sidecar next to the bundle")
+    check(conf == Path(str(clap_dest) + ".conf"), "mac config file next to the bundle")
     text = conf.read_text()
-    check(f"runtime = {p.runtime_dir}" in text, "mac sidecar carries runtime")
-    check("uid = 54365736" in text, "mac sidecar carries the uid")
-    check("qemu = qemu-aarch64" not in text, "mac sidecar leaves qemu-user keys empty")
+    check(f"runtime = {p.runtime_dir}" in text, "mac config file carries runtime")
+    check("uid = 54365736" in text, "mac config file carries the uid")
+    check("qemu = qemu-aarch64" not in text, "mac config file leaves qemu-user keys empty")
 
     # ensure_runtime must see the provisioned runtime as complete.
     cm.ensure_runtime(p)

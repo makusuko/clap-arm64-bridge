@@ -52,6 +52,10 @@
 #include "bridge_instance.h"
 #include "bridge_protocol.h"
 
+/* Bump with every release; keep in sync with the host version string in
+ * src/bridge/bridge_clap.c and packaging/build-packages.sh VERSION. */
+#define BRIDGE_VERSION "0.7.0"
+
 namespace {
 
 std::string ownDir()
@@ -82,7 +86,7 @@ std::string ownDir()
 }
 
 /* Per-install configuration. A copied .clap (one per installed plug-in,
- * see tools/cab_manager.py) reads a sidecar file next to itself,
+ * see tools/cab_manager.py) reads a config file next to itself,
  * `<name>.clap.conf`, with `key = value` lines:
  *
  *   plugin = /abs/path/to/plugin.aarch64.so   (required)
@@ -97,6 +101,11 @@ std::string ownDir()
  *                              fills it from the guest descriptor)
  *   id = catalog-id           (fallback id suffix when uid is absent)
  *   name = Display Name      (overrides the CLAP plug-in name)
+ *   type = instrument         (catalog kind; feeds the description
+ *                              fallback when the guest has no description)
+ *   description = <text>      (the guest's own description, extracted by
+ *                              cab-manager at install time; the front-end
+ *                              prefixes it with "[arm64] ")
  *   runtime = C:\\...\\ClapARMBridge\\runtime   (Windows: dir with
  *                             qemu-system-aarch64.exe, vmlinuz,
  *                             initramfs.cpio.gz; selects the system-VM
@@ -105,10 +114,11 @@ std::string ownDir()
  *                             backed transport; qemu-system-aarch64,
  *                             vmlinuz, initramfs.cpio.gz)
  *
- * The CAB_* environment variables override the sidecar, which keeps the
+ * The CAB_* environment variables override the config file, which keeps the
  * single-plug-in test setup working without any files. */
 struct Settings {
-    std::string pluginPath, qemu, sysroot, bridgeBin, uid, clapId, id, name, runtime;
+    std::string pluginPath, qemu, sysroot, bridgeBin, uid, clapId, id, name, runtime,
+        type, description;
 };
 
 static Settings g_settings;
@@ -122,7 +132,7 @@ static std::string trim(const std::string& s)
     return s.substr(b, e - b + 1);
 }
 
-static bool loadSidecar(const std::string& path, Settings& out)
+static bool loadConfig(const std::string& path, Settings& out)
 {
     std::ifstream in(path);
     if (!in)
@@ -145,6 +155,8 @@ static bool loadSidecar(const std::string& path, Settings& out)
         else if (key == "clap_id") out.clapId = val;
         else if (key == "id") out.id = val;
         else if (key == "name") out.name = val;
+        else if (key == "type") out.type = val;
+        else if (key == "description") out.description = val;
         else if (key == "runtime") out.runtime = val;
     }
     return true;
@@ -479,10 +491,10 @@ const char* const pluginFeatures[] = {
     nullptr
 };
 
-/* The descriptor is filled in entryInit: a sidecar with an `id` makes each
+/* The descriptor is filled in entryInit: a config file with an `id` makes each
  * installed copy of the .clap a distinct CLAP plug-in for the DAW. */
 static clap_plugin_descriptor g_descriptor {};
-static std::string g_descriptorId, g_descriptorName;
+static std::string g_descriptorId, g_descriptorName, g_descriptorDescription;
 static std::string g_idSuffix;          // uid or catalog id, "" for the generic front-end
 static std::string g_presetLocation;   // PLUGIN-kind location URI for preset discovery/load
 static std::string g_presetLocationName;
@@ -491,7 +503,7 @@ static clap_preset_discovery_provider_descriptor g_providerDescriptor {};
 
 static void initDescriptor()
 {
-    /* Identity: a CLAP guest keeps its own CLAP id (sidecar clap_id,
+    /* Identity: a CLAP guest keeps its own CLAP id (config key clap_id,
      * filled by cab-manager from the plug-in descriptor) so projects
      * transfer with the exact identity; VST2 guests use the uid-derived
      * scheme, which carries the MPC plug-in's uniqueId. */
@@ -506,6 +518,26 @@ static void initDescriptor()
     g_descriptorName = !g_settings.name.empty() ? g_settings.name
                        : !g_settings.id.empty()  ? g_settings.id
                                                  : "clap-arm64-bridge";
+    /* The description carries the marker as a prefix. The guest's own
+     * description wins (config key description, extracted by cab-manager at
+     * install time; the descriptor is static, so a live query cannot
+     * work); when the guest has none, generic information: the name, the
+     * catalog kind, or the bridge itself. The id, the display name and
+     * the file names stay 1:1 with the device, so project formats that
+     * resolve plug-ins by name (.flp, .dawproject imports matching by
+     * name) keep working; no format resolves by description. */
+    /* Without a config file or CAB_NAME the name is the bridge itself;
+     * drop it from the generic tiers so the text does not read
+     * "clap-arm64-bridge, bridged by clap-arm64-bridge". */
+    const std::string namePrefix = g_descriptorName == "clap-arm64-bridge"
+        ? "" : g_descriptorName + ", ";
+    if (!g_settings.description.empty())
+        g_descriptorDescription = "[arm64] " + g_settings.description;
+    else if (!g_settings.type.empty())
+        g_descriptorDescription = "[arm64] " + namePrefix + "bridged, " + g_settings.type;
+    else
+        g_descriptorDescription = "[arm64] " + namePrefix
+            + "bridged by clap-arm64-bridge " BRIDGE_VERSION;
     g_descriptor.clap_version = CLAP_VERSION;
     g_descriptor.id = g_descriptorId.c_str();
     g_descriptor.name = g_descriptorName.c_str();
@@ -513,8 +545,8 @@ static void initDescriptor()
     g_descriptor.url = "";
     g_descriptor.manual_url = "";
     g_descriptor.support_url = "";
-    g_descriptor.version = "0.6.0";
-    g_descriptor.description = "Hosts one aarch64 VST2 or CLAP plug-in in a qemu-user bridge process";
+    g_descriptor.version = BRIDGE_VERSION;
+    g_descriptor.description = g_descriptorDescription.c_str();
     g_descriptor.features = pluginFeatures;
 
     /* Presets: the plug-in's VST2 programs, exposed through a PLUGIN-kind
@@ -683,7 +715,7 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
 {
     Plugin* self = Plugin::self(plugin);
     if (g_settings.pluginPath.empty()) {
-        fprintf(stderr, "clap-arm64-bridge: no plug-in configured (set CAB_PLUGIN or write a <name>.clap.conf sidecar)\n");
+        fprintf(stderr, "clap-arm64-bridge: no plug-in configured (set CAB_PLUGIN or write a <name>.clap.conf)\n");
         return false;
     }
     self->bridge = nullptr;
@@ -736,10 +768,10 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
                     }
                 }
             }
-            /* Identity check: the sidecar clap_id should match the guest. */
+            /* Identity check: the config key clap_id should match the guest. */
             std::string guestId = self->bridge->pluginId();
             if (!g_settings.clapId.empty() && !guestId.empty() && guestId != g_settings.clapId)
-                fprintf(stderr, "clap-arm64-bridge: warning: sidecar clap_id %s but %s reports id %s\n",
+                fprintf(stderr, "clap-arm64-bridge: warning: config clap_id %s but %s reports id %s\n",
                         g_settings.clapId.c_str(), g_settings.pluginPath.c_str(), guestId.c_str());
             return true;
         }
@@ -757,7 +789,7 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
         if (!g_settings.uid.empty()) {
             uint32_t want = (uint32_t)strtoul(g_settings.uid.c_str(), nullptr, 16);
             if ((uint32_t)self->info.uniqueId != want)
-                fprintf(stderr, "clap-arm64-bridge: warning: sidecar uid %s but %s reports uniqueId %08x\n",
+                fprintf(stderr, "clap-arm64-bridge: warning: config uid %s but %s reports uniqueId %08x\n",
                         g_settings.uid.c_str(), g_settings.pluginPath.c_str(),
                         (uint32_t)self->info.uniqueId);
         }
@@ -1634,7 +1666,7 @@ bool CLAP_ABI providerInit(const clap_preset_discovery_provider* provider)
     PresetProvider* self = (PresetProvider*)provider->provider_data;
     /* CLAP guests have no programs (presets travel as DAW state):
      * declaring a preset location would show an empty, broken entry in
-     * the DAW. The sidecar clap_id identifies a CLAP payload without
+     * the DAW. The config file's clap_id identifies a CLAP payload without
      * booting the guest (which providerGetMetadata would otherwise do
      * anyway on the first crawl). */
     if (!g_settings.clapId.empty())
@@ -1803,19 +1835,19 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     if (g_initCount++ > 0)
         return true;
     Settings s;
-    /* Sidecar next to this .clap: <name>.clap.conf (written by cab-manager).
+    /* Config file next to this .clap: <name>.clap.conf (written by cab-manager).
      * On macOS the host passes the Mach-O inside the bundle
-     * (.../Name.clap/Contents/MacOS/Name); cab-manager writes the sidecar
+     * (.../Name.clap/Contents/MacOS/Name); cab-manager writes the config file
      * next to the bundle, so also try <bundle>.clap.conf there. */
     if (pluginPath && *pluginPath) {
         std::string path = pluginPath;
-        if (!loadSidecar(path + ".conf", s)) {
+        if (!loadConfig(path + ".conf", s)) {
             size_t marker = path.find(".clap/Contents/MacOS/");
             if (marker != std::string::npos)
-                loadSidecar(path.substr(0, marker + 5) + ".conf", s);
+                loadConfig(path.substr(0, marker + 5) + ".conf", s);
         }
     }
-    /* Environment overrides the sidecar (keeps the test setup file-free). */
+    /* Environment overrides the config file (keeps the test setup file-free). */
     applyEnv("CAB_PLUGIN", s.pluginPath);
     applyEnv("CAB_QEMU", s.qemu);
     applyEnv("CAB_SYSROOT", s.sysroot);
@@ -1824,6 +1856,8 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     applyEnv("CAB_CLAP_ID", s.clapId);
     applyEnv("CAB_ID", s.id);
     applyEnv("CAB_NAME", s.name);
+    applyEnv("CAB_TYPE", s.type);
+    applyEnv("CAB_DESCRIPTION", s.description);
     applyEnv("CAB_RUNTIME", s.runtime);
     if (s.qemu.empty()) s.qemu = "qemu-aarch64";
     if (s.sysroot.empty()) s.sysroot = "/usr/aarch64-linux-gnu";

@@ -67,7 +67,26 @@ build_local() {
         && echo "layout identical on both architectures"
 }
 
+check_version_consistency() {
+    # The version lives in several places; fail the build when they drift.
+    local v_pkg v
+    v_pkg=$(sed -n 's/^VERSION=//p' packaging/build-packages.sh)
+    for v in \
+        "$(sed -n 's/#define BRIDGE_VERSION "\(.*\)"/\1/p' src/host/clap_entry.cpp)" \
+        "$(grep -o '"[0-9][0-9.]*"' src/bridge/bridge_clap.c | head -1 | tr -d '"')" \
+        "$(sed -n 's/^Version: *//p' packaging/clap-arm64-bridge.spec)" \
+        "$(sed -n 's/^Version: *//p' packaging/deb/control)" \
+        "$(sed -n 's/.*"clap-arm64-bridge \([0-9.]*\)".*/\1/p' packaging/cab-manager.1 | head -1)" \
+        "$(sed -n 's/.*"clap-arm64-bridge \([0-9.]*\)".*/\1/p' packaging/clap-arm64-bridge.7 | head -1)"; do
+        [ "$v" = "$v_pkg" ] || { echo "FAIL: version mismatch: '$v' != '$v_pkg'" >&2; exit 1; }
+    done
+    echo "== version consistency: $v_pkg in all places =="
+}
+
 run_tests() {
+    check_version_consistency
+    local BRIDGE_VERSION
+    BRIDGE_VERSION=$(sed -n 's/^VERSION=//p' packaging/build-packages.sh)
     export CAB_QEMU="$QEMU" CAB_SYSROOT="$SYSROOT"
     export CAB_PLUGIN="$PWD/build/aarch64/test_gain.so"
     export CAB_BRIDGE="$PWD/build/aarch64/bridge_aarch64"
@@ -91,9 +110,58 @@ run_tests() {
     ./build/x86_64/test_host_clap "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
         "$PWD/build/aarch64/test_gain.clap" - "$PWD/build/poll-shm-clap.bin"
     echo "== CLAP front-end test (CLAP guest) =="
-    CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
-    CAB_CLAP_ID="dev.clap-arm64-bridge.test-clap" \
+    env -u CAB_TYPE -u CAB_DESCRIPTION \
+        CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
+        CAB_CLAP_ID="dev.clap-arm64-bridge.test-clap" \
+        CAB_NAME="Test Gain" \
+        CAB_BRIDGE_VERSION="$BRIDGE_VERSION" \
         ./build/x86_64/clap_frontend_clap_test ./build/x86_64/clap-arm64-bridge.clap
+    echo "== CLAP front-end test (description: guest's own beats kind) =="
+    env \
+        CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
+        CAB_CLAP_ID="dev.clap-arm64-bridge.test-clap" \
+        CAB_NAME="Test Gain" \
+        CAB_TYPE="instrument" \
+        CAB_DESCRIPTION="Two oscillators and a gain" \
+        CAB_BRIDGE_VERSION="$BRIDGE_VERSION" \
+        ./build/x86_64/clap_frontend_clap_test ./build/x86_64/clap-arm64-bridge.clap
+    echo "== CLAP front-end test (description: kind fallback) =="
+    env -u CAB_DESCRIPTION \
+        CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
+        CAB_CLAP_ID="dev.clap-arm64-bridge.test-clap" \
+        CAB_NAME="Test Gain" \
+        CAB_TYPE="instrument" \
+        CAB_BRIDGE_VERSION="$BRIDGE_VERSION" \
+        ./build/x86_64/clap_frontend_clap_test ./build/x86_64/clap-arm64-bridge.clap
+    echo "== guest --describe (VST2 + CLAP fixtures) =="
+    "$QEMU" -L "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" --describe \
+        "$PWD/build/aarch64/test_gain.so" \
+        | grep -q "^description: Test Gain$" \
+        || { echo "FAIL: --describe VST2 description line" >&2; exit 1; }
+    "$QEMU" -L "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" --describe \
+        "$PWD/build/aarch64/test_gain.clap" \
+        | grep -q "^description: Test plug-in for the CLAP guest mode$" \
+        || { echo "FAIL: --describe CLAP description line" >&2; exit 1; }
+    echo "== CLAP front-end test (config file driven) =="
+    cfgdir=$(mktemp -d)
+    cp ./build/x86_64/clap-arm64-bridge.clap "$cfgdir/wrapper.clap"
+    cat > "$cfgdir/wrapper.clap.conf" <<EOF
+plugin = $PWD/build/aarch64/test_gain.clap
+bridge = $PWD/build/aarch64/bridge_aarch64
+sysroot = $SYSROOT
+qemu = $QEMU
+clap_id = dev.clap-arm64-bridge.test-clap
+name = Config Driven
+type = instrument
+description = Own text from config
+EOF
+    env -u CAB_PLUGIN -u CAB_QEMU -u CAB_SYSROOT -u CAB_BRIDGE -u CAB_UID \
+        -u CAB_ID -u CAB_NAME -u CAB_RUNTIME -u CAB_CLAP_ID -u CAB_TYPE \
+        -u CAB_DESCRIPTION -u CAB_BRIDGE_VERSION \
+        ./build/x86_64/clap_host_test "$cfgdir/wrapper.clap" smoke \
+        | grep -q "description=\[arm64\] Own text from config" \
+        || { echo "FAIL: config-file-driven description" >&2; rm -rf "$cfgdir"; exit 1; }
+    rm -rf "$cfgdir"
     echo "== state transfer round trip (CLAP guest) =="
     CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
         ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip

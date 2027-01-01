@@ -36,7 +36,7 @@ Install
    qemu when bundled.
 2. cab-manager.bat install <plugin-id>
    Downloads from the Open MPC catalog and installs a per-plug-in
-   front-end + sidecar into %LOCALAPPDATA%\Programs\Common\CLAP.
+   front-end + config file into %LOCALAPPDATA%\Programs\Common\CLAP.
    Other commands: search / available / info / list / update / remove /
    runtime. Run cab-manager.bat <command> --help for details.
 3. Rescan the plug-in list in the DAW.
@@ -57,7 +57,7 @@ Layout
 %LOCALAPPDATA%\ClapARMBridge\runtime\    qemu, kernel, initramfs, front-end
 %LOCALAPPDATA%\ClapARMBridge\plugins\    installed aarch64 plug-ins
 %LOCALAPPDATA%\ClapARMBridge\cache\      catalog + download cache
-%LOCALAPPDATA%\Programs\Common\CLAP\     per-plug-in .clap + .conf sidecars
+%LOCALAPPDATA%\Programs\Common\CLAP\     per-plug-in .clap + .conf files
 
 Notes
 -----

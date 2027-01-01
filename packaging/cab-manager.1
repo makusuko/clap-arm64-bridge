@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: LGPL-3.0-or-later
-.TH CAB-MANAGER 1 "2026-12-30" "clap-arm64-bridge 0.6.0" "User Commands"
+.TH CAB-MANAGER 1 "2027-01-01" "clap-arm64-bridge 0.7.0" "User Commands"
 .SH NAME
 cab-manager \- browse the Open MPC catalog and install aarch64 plug-ins into ~/.clap
 .SH SYNOPSIS
@@ -15,7 +15,7 @@ as clap-arm64-bridge front-ends. Each installed plug-in gets its own
 .I <name>.clap
 plus a
 .I <name>.clap.conf
-sidecar; the CLAP plug-in id carries the plug-in's real VST2 uid (VST2
+config file. The CLAP plug-in id carries the plug-in's real VST2 uid (VST2
 payloads) or its own CLAP id (CLAP payloads, catalog key clap_id) so host
 and MPC identities match and projects transfer. The plug-in audio runs in
 a qemu-user process (see clap-arm64-bridge(7)).
@@ -47,6 +47,11 @@ install) or the project build directory.
 .TP
 .B install PLUGIN... [--version V] [--beta] [--force]
 Download and install into ~/.clap. Installs missing dependencies.
+On posix, also runs the payload briefly under qemu-user
+(bridge_aarch64 --describe) to read its own description for the config file;
+this executes the downloaded code as the user, like loading it in a DAW.
+Opt out with CAB_DESCRIBE=0 (the front-end then uses its generic
+description fallback).
 .TP
 .B update [PLUGIN...] [--beta] [--force]
 Update installed plug-ins to the newest stable aarch64 build.
@@ -75,7 +80,8 @@ Refetch the catalog.
 .SH FILES
 .TP
 .I ~/.clap/
-DAW CLAP folder; installed front-ends and sidecars.
+DAW CLAP folder; installed front-ends and config files (keys incl. type and
+description, see clap-arm64-bridge(7)).
 .TP
 .I ~/.local/share/clap-arm64-bridge/
 Runtime (bridge_aarch64, sysroot, front-end), plug-in folders, registry.
@@ -86,6 +92,14 @@ Catalog and download cache.
 .TP
 .B CAB_CATALOG, CAB_RUNTIME_SRC, CAB_QEMU, CAB_SYSROOT, CAB_PLUGIN, CAB_BRIDGE, CAB_UID, CAB_ID, CAB_NAME
 Overrides for catalog URL, runtime source and front-end configuration.
+.TP
+.B CAB_DESCRIBE
+Set to 0 to skip the install-time payload run that extracts the guest's
+own description (Linux only).
+.TP
+.B CAB_TYPE, CAB_DESCRIPTION
+Front-end description fallback inputs (config keys type/description;
+see clap-arm64-bridge(7)).
 .SH EXAMPLES
 .nf
 cab-manager runtime

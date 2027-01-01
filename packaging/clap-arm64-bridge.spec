@@ -1,5 +1,5 @@
 Name:           clap-arm64-bridge
-Version:        0.6.0
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        Run aarch64 VST2 and CLAP plug-ins on x86_64 Linux hosts (qemu-user bridge)
 License:        LGPLv3+
@@ -46,6 +46,11 @@ cp -a /src/dist/stage-rpm/. %{buildroot}/
 /usr/share/doc/clap-arm64-bridge/
 
 %changelog
+* Fri Jan 01 2027 makusuko <30700548+makusuko@users.noreply.github.com> - 0.7.0-1
+- 0.7.0: descriptor description carries a "[arm64] " marker prefix with
+  the guest's own description (config file, via bridge_aarch64 --describe at
+  install), else generic name/kind/bridge text; id, display name and file
+  names stay 1:1 with the device
 * Wed Dec 30 2026 makusuko <30700548+makusuko@users.noreply.github.com> - 0.6.0-1
 - 0.6.0: bridge aarch64 Linux CLAP plug-ins as well as VST2 (protocol v2,
   CLAP guest host, lossless CLAP event carrier, cab-manager CLAP payloads)

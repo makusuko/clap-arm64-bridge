@@ -55,9 +55,9 @@ static void CLAP_ABI hostRequestRestart(const clap_host*) {}
 static void CLAP_ABI hostRequestProcess(const clap_host*) {}
 static void CLAP_ABI hostRequestCallback(const clap_host*) {}
 
-/* The descriptor id a wrapper must present: the sidecar conf next to it
+/* The descriptor id a wrapper must present: the config file next to it
  * declares the identity (clap_id verbatim for CLAP guests, else the
- * uid-derived scheme). The parsing mirrors the front-end's loadSidecar
+ * uid-derived scheme). The parsing mirrors the front-end's loadConfig
  * (trim, '#' comments; the front-end lets CAB_* env override the conf,
  * which the real-plug-in test clears). Without a conf the in-tree
  * fixture's dev prefix applies. Returns false when no conf exists. */
@@ -138,11 +138,14 @@ int main(int argc, char** argv)
     const clap_plugin_descriptor* desc = factory->get_plugin_descriptor(factory, 0);
     std::string wantId;
     if (expectedId(argv[1], wantId))
-        check(desc && wantId == desc->id, "plug-in descriptor id (sidecar)");
+        check(desc && wantId == desc->id, "plug-in descriptor id (config file)");
     else
         check(desc && strncmp(desc->id, "dev.clap-arm64-bridge", 21) == 0, "plug-in descriptor id");
-    if (desc)
+    if (desc) {
         printf("     id=%s name=%s\n", desc->id, desc->name);
+        if (desc->description)
+            printf("     description=%s\n", desc->description);
+    }
 
     clap_host host = {
         CLAP_VERSION, nullptr,

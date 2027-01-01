@@ -27,7 +27,7 @@ architecture.
   aarch64 CLAP plug-in whose release ships no `.mmod` synths; the
   fixture's `payload-extra/` tree is staged beside the installed payload,
   and `tests/clap_host_test.cpp` derives the expected descriptor id from
-  the wrapper's sidecar conf). `./build.sh validate` runs clap-validator
+  the wrapper's config file). `./build.sh validate` runs clap-validator
   when available. CI (`.github/workflows/ci.yml`) runs build + test + real
   in bookworm plus a `windows` job (MinGW build, Wine transport test, zip
   packaging).
@@ -107,9 +107,19 @@ architecture.
   (clap_entry.cpp) switches on `info.format`: real ids/ranges/flags, direct
   value_to_text/text_to_value, processClap event pass-through, real
   activate/start/stop/reset commands; VST2 mode keeps the normalized
-  params + MIDI translation + probe/textmap machinery. Sidecar key
+  params + MIDI translation + probe/textmap machinery. Config key
   `clap_id` (env CAB_CLAP_ID) makes the front-end id the guest's own CLAP
-  id verbatim. `bridge_aarch64 --describe PLUGIN` prints format+identity.
+  id verbatim. `bridge_aarch64 --describe PLUGIN` prints
+  format+identity+description. Descriptor marker: the description carries
+  a "[arm64] " prefix with the guest's own description (config key
+  `description`, extracted by cab-manager at install time via
+  `bridge_aarch64 --describe`, Linux only, opt-out CAB_DESCRIBE=0; the
+  descriptor is static, so no live query; dropped when equal to the
+  name), else "[arm64] <name>, bridged, <kind>" (config key `type`), else
+  "[arm64] <name>, bridged by clap-arm64-bridge <version>". Safe: no
+  project format resolves by description. The id, display name and file
+  names stay 1:1 on purpose: .flp and .dawproject imports resolve
+  plug-ins by name (README).
 - `tools/cab_manager.py` also installs CLAP payloads: catalog versions
   with `assets.clap` (zip holding an aarch64 .clap) + `clap_id` (release
   manifest `clap_id`/`clap` fields or catalog version key; validated: no
@@ -208,7 +218,7 @@ architecture.
 - `tools/cab_manager.py` is the catalog + install CLI (stdlib only; built
   into the single-file `build/cab-manager` zipapp by `./build.sh manager`,
   python 3.6-compatible). Test it with `--root <tmp>` and
-  `--catalog file://...` so nothing touches the real ~/.clap. The sidecar's
+  `--catalog file://...` so nothing touches the real ~/.clap. The config file's
   `uid` must be the plug-in's real VST2 uniqueId (hex, from the release
   manifest, catalog manifest as fallback): the CLAP id derives from it so
   host and MPC identities match; reject installs without a valid uid.
@@ -225,7 +235,7 @@ architecture.
   retries locked-file renames on Windows only (a DAW maps loaded .clap
   files); the nt runtime install copies the whole source dir flat (a
   Windows qemu build needs its DLLs next to the .exe) after validating the
-  four core files, and sidecars carry `runtime = <dir>` with empty
+  four core files, and config files carry `runtime = <dir>` with empty
   bridge/sysroot/qemu keys.
 - macOS: `./build.sh macos` cross-builds the front-end with **zig**
   (x86_64-macos + aarch64-macos slices, `llvm-lipo` -> universal2) into
@@ -240,7 +250,7 @@ architecture.
   (`platform_layout("mac")`: wrappers as .clap **bundles** into
   ~/Library/Audio/Plug-Ins/CLAP, data under
   ~/Library/Application Support/ClapARMBridge); the front-end falls back
-  to the bundle-level `<Name>.clap.conf` sidecar when the host passes the
+  to the bundle-level `<Name>.clap.conf` config file when the host passes the
   Mach-O path inside the bundle. `packaging/build-macos-pkg.sh` ships
   payload + tar.gz + install.command everywhere and a .dmg via hdiutil
   only on a Mac (no working HFS+ writer on Linux: libdmg-hfsplus
