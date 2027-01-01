@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -37,6 +38,9 @@
 #include <cstring>
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -45,6 +49,7 @@
 #endif
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -113,12 +118,16 @@ std::string ownDir()
  *   runtime = /.../ClapARMBridge/runtime       (macOS: same role, RAM-
  *                             backed transport; qemu-system-aarch64,
  *                             vmlinuz, initramfs.cpio.gz)
+ *   trace = 1 | <path>        opt-in lifecycle trace (Phase 0
+ *                             measurement); 1/true/on picks the default
+ *                             path <tmp>/cab-trace-<pid>.log, any other
+ *                             value is the file path. Off by default.
  *
  * The CAB_* environment variables override the config file, which keeps the
  * single-plug-in test setup working without any files. */
 struct Settings {
     std::string pluginPath, qemu, sysroot, bridgeBin, uid, clapId, id, name, runtime,
-        type, description;
+        type, description, trace;
 };
 
 static Settings g_settings;
@@ -158,6 +167,7 @@ static bool loadConfig(const std::string& path, Settings& out)
         else if (key == "type") out.type = val;
         else if (key == "description") out.description = val;
         else if (key == "runtime") out.runtime = val;
+        else if (key == "trace") out.trace = val;
     }
     return true;
 }
@@ -167,6 +177,121 @@ static void applyEnv(const char* name, std::string& field)
     const char* v = getenv(name);
     if (v && *v)
         field = v;
+}
+
+/* ---- CAB_TRACE: opt-in lifecycle trace (Phase 0 measurement) ----
+ * Off by default. Enabled by the config file key `trace` or the
+ * CAB_TRACE env var (Finder/Dock-launched DAWs inherit no shell
+ * environment, hence the config key). Value 1/true/on/yes picks the
+ * default path <tmp>/cab-trace-<pid>.log, 0/no/false/off (or empty)
+ * disables, any other value is the file path. Never called from
+ * audio-thread callbacks (process, start/stop_processing, reset);
+ * factory and preset-provider calls may arrive from indexer threads,
+ * so appends are mutex-serialized. One file per pid, single write()
+ * per line with O_APPEND, 8 MiB size cap, created 0600 with O_NOFOLLOW
+ * (a pre-planted symlink disables the trace instead of redirecting
+ * it). Home-directory prefixes are redacted (module paths contain the
+ * username); do not commit raw traces. */
+static bool g_traceEnabled = false;
+static std::string g_tracePath;
+static std::mutex g_traceMutex;
+static const long TRACE_MAX_BYTES = 8 << 20;
+
+static bool traceTruthy(const std::string& v)
+{
+    return v == "1" || v == "true" || v == "on" || v == "yes";
+}
+
+static bool traceFalsy(const std::string& v)
+{
+    return v.empty() || v == "0" || v == "no" || v == "false" || v == "off";
+}
+
+static void traceInit(const Settings& s)
+{
+    g_traceEnabled = false;
+    g_tracePath.clear();
+    if (traceFalsy(s.trace))
+        return;
+    std::string path = s.trace;
+    if (traceTruthy(path)) {
+#ifdef _WIN32
+        char temp[MAX_PATH + 1];
+        DWORD n = GetTempPathA(MAX_PATH + 1, temp);
+        std::string dir = (n > 0 && n <= MAX_PATH) ? temp : ".";
+        path = dir + "cab-trace-" + std::to_string(GetCurrentProcessId()) + ".log";
+#else
+        const char* tmp = getenv("TMPDIR");
+        path = std::string(tmp && *tmp ? tmp : "/tmp") + "/cab-trace-"
+             + std::to_string((long)getpid()) + ".log";
+#endif
+    }
+    g_tracePath = path;
+    g_traceEnabled = true;
+}
+
+static std::string traceRedact(std::string text)
+{
+#ifdef _WIN32
+    const char* home = getenv("USERPROFILE");
+#else
+    const char* home = getenv("HOME");
+#endif
+    if (!home || !*home)
+        return text;
+    std::string h = home;
+    while (h.size() > 1 && h.back() == '/')
+        h.pop_back();
+    if (h == "/")
+        return text;
+    /* Replace only whole path prefixes: /home/u must not redact
+     * /home/user2. */
+    size_t pos = 0;
+    while ((pos = text.find(h, pos)) != std::string::npos) {
+        size_t after = pos + h.size();
+        if (after == text.size() || text[after] == '/') {
+            text.replace(pos, h.size(), "~");
+            pos += 1;
+        } else {
+            pos = after;
+        }
+    }
+    return text;
+}
+
+static void traceEvent(const char* event, const std::string& detail = "")
+{
+    if (!g_traceEnabled)
+        return;
+    std::lock_guard<std::mutex> g(g_traceMutex);
+#ifdef _WIN32
+    int fd = _open(g_tracePath.c_str(),
+                   _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT,
+                   _S_IREAD | _S_IWRITE);
+#else
+    int fd = open(g_tracePath.c_str(),
+                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+#endif
+    if (fd < 0)
+        return; /* includes a pre-planted symlink (O_NOFOLLOW) */
+    off_t size = lseek(fd, 0, SEEK_END);
+    if (size < 0 || size > TRACE_MAX_BYTES) {
+        close(fd);
+        return; /* size cap: stop appending, keep the baseline readable */
+    }
+    long long ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+#ifdef _WIN32
+    long pid = (long)GetCurrentProcessId();
+#else
+    long pid = (long)getpid();
+#endif
+    char line[1024];
+    int n = snprintf(line, sizeof line, "%lld %ld %s %s\n", ms, pid, event,
+                     traceRedact(detail).c_str());
+    if (n > 0)
+        (void)!write(fd, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+    close(fd);
 }
 
 /* ---- system-VM transport (Windows: ivshmem, macOS: RAM-backed) ----
@@ -717,6 +842,12 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
         fprintf(stderr, "clap-arm64-bridge: no plug-in configured (set CAB_PLUGIN or write a <name>.clap.conf)\n");
         return false;
     }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsedMs = [&t0] {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+    };
+    traceEvent("instance-init-start", g_settings.pluginPath);
     self->bridge = nullptr;
     std::string guestPath;
     for (int attempt = 0;; attempt++) {
@@ -725,6 +856,7 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
         } catch (const std::exception& e) {
             /* memfd/fork/resource failures must not escape into the DAW. */
             fprintf(stderr, "clap-arm64-bridge: cannot start the bridge process: %s\n", e.what());
+            traceEvent("instance-init-fail", std::string("bridge-start: ") + e.what());
             return false;
         }
         if (self->bridge->open(guestPath, self->info))
@@ -740,6 +872,12 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
                      && !self->bridge->guestReady() && attempt < 2;
         fprintf(stderr, "clap-arm64-bridge: failed to open %s through the bridge%s\n",
                 guestPath.c_str(), retry ? " (retrying)" : "");
+        traceEvent(retry ? "instance-init-retry" : "instance-init-fail",
+                   std::string("open: guest ") +
+                   (self->bridge->guestDied()
+                        ? (self->bridge->guestReady() ? "died after ready (panic/crash)"
+                                                     : "died before ready (launch race)")
+                        : "alive (plug-in error or timeout)"));
         delete self->bridge;
         self->bridge = nullptr;
         removeVmTemp(self->vmTempDir);
@@ -776,6 +914,7 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
             if (!g_settings.clapId.empty() && !guestId.empty() && guestId != g_settings.clapId)
                 fprintf(stderr, "clap-arm64-bridge: warning: config clap_id %s but %s reports id %s\n",
                         g_settings.clapId.c_str(), g_settings.pluginPath.c_str(), guestId.c_str());
+            traceEvent("instance-init-ok", std::to_string(elapsedMs()) + " ms clap");
             return true;
         }
         if (self->info.numParams < 0 || self->info.numParams > MAX_GUEST_COUNT) {
@@ -798,14 +937,17 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
         }
     } catch (const std::exception& e) {
         fprintf(stderr, "clap-arm64-bridge: init failed: %s\n", e.what());
+        traceEvent("instance-init-fail", std::string("setup: ") + e.what());
         return false;
     }
+    traceEvent("instance-init-ok", std::to_string(elapsedMs()) + " ms vst2");
     return true;
 }
 
 void CLAP_ABI pluginDestroy(const clap_plugin* plugin)
 {
     Plugin* self = Plugin::self(plugin);
+    traceEvent("instance-destroy");
     if (self->bridge) {
         self->bridge->close();
         delete self->bridge;
@@ -849,12 +991,14 @@ bool CLAP_ABI pluginActivate(const clap_plugin* plugin, double sampleRate,
     if (latency >= 0)
         self->info.initialDelay = latency;
     self->activated = true;
+    traceEvent("activate", std::to_string((long long)sampleRate) + " Hz");
     return true;
 }
 
 void CLAP_ABI pluginDeactivate(const clap_plugin* plugin)
 {
     Plugin* self = Plugin::self(plugin);
+    traceEvent("deactivate");
     self->activated = false;
     self->processing = false;
     if (self->bridge) {
@@ -1689,6 +1833,7 @@ bool CLAP_ABI providerInit(const clap_preset_discovery_provider* provider)
 void CLAP_ABI providerDestroy(const clap_preset_discovery_provider* provider)
 {
     PresetProvider* self = (PresetProvider*)provider->provider_data;
+    traceEvent("provider-destroy");
     if (self->bridge) {
         self->bridge->close();
         delete self->bridge;
@@ -1708,8 +1853,14 @@ bool CLAP_ABI providerGetMetadata(const clap_preset_discovery_provider* provider
     /* PLUGIN kind: location is null per spec; also accept our URI form. */
     if (location && g_presetLocation != location)
         return false;
-    if (!self->ensureOpen())
+    /* VST2 guests boot a VM here (preset indexing); CLAP guests skip
+     * (providerInit). The scan-storm cost lands on this call. */
+    traceEvent("provider-metadata-start");
+    if (!self->ensureOpen()) {
+        traceEvent("provider-metadata-fail");
         return false;
+    }
+    traceEvent("provider-metadata-ok", std::to_string(self->info.numPrograms) + " programs");
     clap_universal_plugin_id upid { "clap", g_descriptorId.c_str() };
     for (int32_t i = 0; i < self->info.numPrograms; i++) {
         std::string name = self->bridge->programName(i);
@@ -1744,6 +1895,7 @@ discoveryFactoryCreate(const clap_preset_discovery_factory*,
 {
     if (providerId && g_providerId != providerId)
         return nullptr;
+    traceEvent("provider-create", providerId ? providerId : "");
     PresetProvider* self = new PresetProvider();
     self->indexer = indexer;
     clap_preset_discovery_provider* p = new clap_preset_discovery_provider();
@@ -1811,6 +1963,7 @@ const clap_plugin* CLAP_ABI factoryCreatePlugin(const clap_plugin_factory*, cons
 {
     if (strcmp(pluginId, g_descriptor.id) != 0)
         return nullptr;
+    traceEvent("instance-create", pluginId);
     Plugin* self = new Plugin();
     self->host = host;
     self->clapPlugin.desc = &g_descriptor;
@@ -1864,6 +2017,7 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     applyEnv("CAB_TYPE", s.type);
     applyEnv("CAB_DESCRIPTION", s.description);
     applyEnv("CAB_RUNTIME", s.runtime);
+    applyEnv("CAB_TRACE", s.trace);
     /* A relative plugin path would make the write-confinement directory
      * (and the VM share) relative to the DAW's cwd — often $HOME.
      * Resolve it against the cwd once, here. */
@@ -1887,6 +2041,9 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     if (s.sysroot.empty()) s.sysroot = "/usr/aarch64-linux-gnu";
     if (s.bridgeBin.empty()) s.bridgeBin = ownDir() + "/bridge_aarch64";
     g_settings = s;
+    traceInit(s);
+    traceEvent("module-init", std::string("plugin=") + s.pluginPath +
+               (s.runtime.empty() ? " transport=qemu-user" : " transport=vm"));
     initDescriptor();
     return true;
 }

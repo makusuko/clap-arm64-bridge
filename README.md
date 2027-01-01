@@ -248,6 +248,12 @@ they were built with, on any host with qemu-user.
   `clap_frontend_clap_test` (front-end level: ids, ranges, text
   conversion, note ports, latency/tail, lossless note events, state round
   trip) against `tests/clap_test_plugin.c`, an aarch64 CLAP fixture.
+- `tests/measure-cost.sh [N ...]`: the **Phase 0 cost measurement**:
+  `multi_instance_test` loads the front-end .clap once and creates N
+  instances in one process (the way a DAW does), reporting per-instance
+  init (bridge boot) time, host/children RSS and idle CPU with all
+  instances alive. Linux qemu-user transport; the front-end's system-VM
+  path exists only on Windows/macOS, so VM numbers need those platforms.
 - `tests/sandbox-test.sh` (also run by `./build.sh test`): proves the
   write confinement end to end — a probe binary exec'd as the bridge
   child attempts writes inside and outside the confined tree and reports
@@ -492,8 +498,19 @@ export CAB_PLUGIN=/path/to/openmpc-plugin.aarch64.so   # required
 export CAB_QEMU=qemu-aarch64                            # default
 export CAB_SYSROOT=$PWD/build/aarch64-sysroot           # default: /usr/aarch64-linux-gnu
 export CAB_BRIDGE=$PWD/build/x86_64/bridge_aarch64      # default: next to the .clap
+export CAB_TRACE=1                                     # optional lifecycle trace
 ```
 
+`CAB_TRACE` (or the config file key `trace = 1`, which also works for
+Finder/Dock-launched DAWs that inherit no shell environment) enables an
+opt-in lifecycle trace: one file per process (`<tmp>/cab-trace-<pid>.log`
+by default, or `trace = <path>`), created 0600 with O_NOFOLLOW, single
+write() per line with a size cap, never called from audio-thread
+callbacks (factory/provider calls from indexer threads are
+mutex-serialized). Events: module init, instance create/init/destroy
+with boot duration, activate/deactivate, preset provider lifecycle,
+guest death cause. Home-directory prefixes are redacted; do not commit
+raw traces. Off by default.
 
 Then install `clap-arm64-bridge.clap` into the DAW's CLAP path
 (`~/.clap/` for Bitwig) and rescan. The DAW shows the bridged plug-in's
@@ -598,9 +615,14 @@ builds it and uploads it as an artifact.
   its own qemu-system-aarch64 guest (~512 MB, a few seconds on first
   load). A shared multi-instance VM (slot-based shared region) is
   designed-for but not implemented. Testing on real Windows hardware
-  is still pending. A crashed DAW also leaves its guest VMs running
-  (no parent-death mechanism on Windows yet; macOS uses qemu's
-  `-run-with exit-with-parent=on`, which needs qemu >= 10.2).
+  is still pending. Each qemu child is assigned to a process-wide job
+  object with `KILL_ON_JOB_CLOSE` (created once per front-end module,
+  never closed), so a crashed DAW kills its guest VMs; this is
+  compile- and transport-tested under Wine, but the kill semantics
+  themselves need verification on real Windows (under Wine the qemu
+  process tree crosses the Wine/Unix boundary, so a kill test there
+  cannot prove them). macOS uses qemu's
+  `-run-with exit-with-parent=on`, which needs qemu >= 10.2.
 - **Guest panics exit the VM.** All VM launches pass `panic=-1` (kernel
   cmdline) and `-no-reboot`: a guest kernel panic reboots at once and
   qemu exits instead of resetting, because a reset would re-run the

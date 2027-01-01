@@ -166,6 +166,24 @@ architecture.
   tree; read-only shipped files are possible hardening, not done.
   Verified end to end by tests/sandbox-test.sh (probe exec'd as the
   bridge child; skips on kernels without Landlock).
+- **Phase 0 measurement infra**: `CAB_TRACE` / config key `trace`
+  (clap_entry.cpp traceEvent; off by default; 1/true/on/yes = default
+  path `<tmp>/cab-trace-<pid>.log`, other values = path; never called
+  from audio-thread callbacks, mutex-serialized for indexer threads;
+  single write() per line with O_APPEND, 8 MiB cap, file created 0600
+  with O_NOFOLLOW, home-dir redaction with path-boundary check; events:
+  module-init, instance-create/init-start/init-ok/init-fail/init-retry
+  with guest death cause, destroy, activate/deactivate,
+  provider-create/metadata/destroy).
+  Windows qemu children are assigned to a per-module job object with
+  KILL_ON_JOB_CLOSE (bridge_instance.cpp killJobHandle, created once,
+  never closed; best-effort assignment) so a crashed DAW leaves no
+  orphan VMs; kill semantics need real-Windows verification (under
+  Wine the process tree crosses the Wine/Unix boundary).
+  `tests/measure-cost.sh` + `tests/multi_instance_test.cpp`: N
+  instances in one host process through the front-end .clap, per-instance
+  init ms, host/children RSS (/proc), idle CPU; Linux qemu-user only
+  (the front-end VM path is Win/mac-only).
 - Second transport (system VM / Windows path): `bridge_aarch64 --map PATH`
   mmaps the shared block from a file (an ivshmem BAR via sysfs
   `resource2` under qemu-system, or a plain file) and **polls** the sequence

@@ -768,6 +768,46 @@ struct BridgeInstance::Impl {
         }
         CloseHandle(pi.hThread);
         process = pi.hProcess;
+        /* Kill-on-job-close: a crashed DAW must leave no orphan qemu
+         * (macOS uses qemu's exit-with-parent; Windows has no
+         * parent-death signal). Best effort: assignment fails when the
+         * DAW itself sits in a job that forbids nesting (older
+         * Windows); the child still runs unjobbed then, with a
+         * one-time warning. */
+        if (HANDLE job = killJobHandle()) {
+            if (!AssignProcessToJobObject(job, pi.hProcess)) {
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    fprintf(stderr, "clap-arm64-bridge: warning: cannot assign qemu to the "
+                            "kill job (%lu); a crashed DAW may leave orphan VMs\n",
+                            (unsigned long)GetLastError());
+                }
+            }
+        }
+    }
+
+    /* Process-wide kill job (per front-end module): created once on
+     * first use, never closed; the handle dies with the DAW process,
+     * which is what triggers KILL_ON_JOB_CLOSE for every qemu child
+     * assigned to it. A module deinit must not close it (other
+     * instances' VMs live in the same job). */
+    static HANDLE killJobHandle()
+    {
+        static HANDLE job = [] {
+            HANDLE j = CreateJobObjectA(nullptr, nullptr);
+            if (!j)
+                return (HANDLE)nullptr;
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = {};
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(j, JobObjectExtendedLimitInformation,
+                                         &info, sizeof info)) {
+                CloseHandle(j);
+                return (HANDLE)nullptr;
+            }
+            return j;
+        }();
+        return job;
     }
 
     /* Serial wake socket, set up before the launch so a failure here

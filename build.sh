@@ -58,6 +58,8 @@ build_local() {
         -o build/x86_64/clap_frontend_clap_test tests/clap_frontend_clap_test.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
         -o build/x86_64/state_tool tests/state_tool.cpp -ldl
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
+        -o build/x86_64/multi_instance_test tests/multi_instance_test.cpp -ldl
     "$CC" -O2 -Wall -Wextra \
         -o build/x86_64/sandbox_probe tests/sandbox_probe.c
     # The .clap looks for bridge_aarch64 next to itself by default.
