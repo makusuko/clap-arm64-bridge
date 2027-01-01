@@ -104,7 +104,7 @@ read WAKE_PORT READY_PORT < "$W/wake_ports"
 CMDS=$(cat <<EOF
 export DYLD_FORCE_FLAT_NAMESPACE=1
 export DYLD_INSERT_LIBRARIES=/Volumes/SystemRoot/tmp/stubs.dylib
-$QEMU -machine virt,memory-backend=mem -cpu cortex-a57 -m 512M -smp 2 -display none -serial file:$D/serial.log -nic none -no-reboot -kernel $D/vmlinuz -initrd $D/initramfs.cpio.gz -append "console=ttyAMA0 cab_shm panic=-1" -object memory-backend-file,id=mem,size=536870912,mem-path=$D/guestram.bin,share=on -virtfs local,path=$D/plugdir,mount_tag=plugins,security_model=none,readonly=on -virtfs local,path=$D/ctldir,mount_tag=cabctl,security_model=none -chardev udp,id=wake,host=127.0.0.1,port=$READY_PORT,localaddr=127.0.0.1,localport=$WAKE_PORT -device virtio-serial-pci,id=wakebus -device virtconsole,bus=wakebus.0,chardev=wake
+$QEMU -machine virt,memory-backend=mem -cpu cortex-a57 -m 512M -smp 2 -display none -serial file:$D/serial.log -nic none -no-reboot -kernel $D/vmlinuz -initrd $D/initramfs.cpio.gz -append "console=ttyAMA0 cab_shm panic=-1" -object memory-backend-file,id=mem,size=536870912,mem-path=$D/guestram.bin,share=on -virtfs local,path=$D/plugdir,mount_tag=plugins,security_model=none -virtfs local,path=$D/ctldir,mount_tag=cabctl,security_model=none -chardev udp,id=wake,host=127.0.0.1,port=$READY_PORT,localaddr=127.0.0.1,localport=$WAKE_PORT -device virtio-serial-pci,id=wakebus -device virtconsole,bus=wakebus.0,chardev=wake
 exit
 EOF
 )

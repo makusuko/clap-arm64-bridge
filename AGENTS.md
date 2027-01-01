@@ -43,9 +43,9 @@ architecture.
   Wine) run the full bridge suite against it. `tests/darling-test.sh DIR`
   runs the RAM-backed suite with the guest on macOS qemu under Darling
   (prerequisites in the script header). All stage the test plug-in into a
-  host directory shared read-only over 9p at `/plugins`: the same path
-  the Windows front-end uses for installed plug-ins: so the tests
-  exercise the production plug-in path. The Wine harness needs two helpers
+  host directory shared read-write over 9p at `/plugins` (the plug-in's
+  own payload tree): the same path the Windows front-end uses for
+  installed plug-ins: so the tests exercise the production plug-in path. The Wine harness needs two helpers
   (built by win-test.sh): a stay-alive PE launcher (Wine gives shebang-script children
   a handle that signals immediately, which would make the bridge's
   child-dead check misfire) and a `Z:\`→Unix path-translating script (Wine
@@ -130,6 +130,42 @@ architecture.
 - The shared futexes must stay shared (non-PRIVATE): both processes map the
   same memfd and the kernel keys the futex on the file page, which is what
   lets wakes cross the qemu-user boundary.
+- **Write confinement (all platforms)**: a bridged plug-in may write only
+  inside its own payload directory tree. VM transports export exactly that
+  directory read-write over 9p at `/plugins` (resolveGuestPlugin always
+  shares the payload parent dir; init.c mounts it without MS_RDONLY).
+  Linux qemu-user confines the bridge child with Landlock
+  (setupWriteSandbox in bridge_instance.cpp, `sandboxDir` constructor
+  arg = payload parent dir; write-class rights only, reads and exec
+  unrestricted; UAPI constants defined locally because EL8 headers lack
+  linux/landlock.h; bit values verified against the kernel header and
+  empirically; REFER gated on ABI >= 2, TRUNCATE on ABI >= 3 so ruleset
+  creation does not fail with EINVAL on older kernels; ENOSYS on old
+  kernels and any setup failure degrade to no sandbox with a stderr
+  warning; CAB_SANDBOX=0/no/false/off disables). Host-side, not
+  guest-side: qemu-user before ~8.x does not pass Landlock syscalls
+  through (verified: bookworm qemu-user 7.2 returns ENOSYS), which would
+  silently disable a guest-side sandbox. The ruleset is built in the
+  parent before fork (setupWriteSandbox); the fork child only does
+  prctl + restrict_self + close_range (raw syscalls, async-signal-safe
+  in a multithreaded DAW) and drops every inherited fd except the memfd
+  (Landlock mediates open-time lookups only; writes through an
+  inherited DAW fd would bypass it). Rules on regular files are accepted
+  when they grant only file rights (verified), so the polling
+  transport's shared file gets its own WRITE_FILE|TRUNCATE rule instead
+  of widening the tree to its parent directory; /dev/null gets a
+  best-effort WRITE_FILE rule (popen redirects). Boundaries: the
+  confined tree is the payload's PARENT directory, so an ad-hoc
+  CAB_PLUGIN inside a shared directory exposes sibling files to writes
+  (cab-manager installs are per-plug-in dirs); install-time
+  `bridge_aarch64 --describe` runs unconfined (same trust level as the
+  installer); on the VM transports a plug-in cannot see sibling
+  plug-ins' directories at all (catalog `depends` chains that read a
+  dependency's files need the ro-root + rw-overlay share design, see
+  .local/design-shared-vm.md). Shipped files stay writable inside the
+  tree; read-only shipped files are possible hardening, not done.
+  Verified end to end by tests/sandbox-test.sh (probe exec'd as the
+  bridge child; skips on kernels without Landlock).
 - Second transport (system VM / Windows path): `bridge_aarch64 --map PATH`
   mmaps the shared block from a file (an ivshmem BAR via sysfs
   `resource2` under qemu-system, or a plain file) and **polls** the sequence
@@ -179,9 +215,11 @@ architecture.
   boots the Debian arm64 kernel, loads the 9p module chain
   (netfs, fscache, 9pnet, 9p, virtio_pci_legacy_dev, virtio_pci_modern_dev,
   virtio_pci, 9pnet_virtio: order follows the kernel build's depends)
-  with finit_module and mounts the host plug-in share read-only at
+  with finit_module and mounts the host plug-in share read-write at
   `/plugins` before exec'ing the bridge; a failed mount is a warning, not
-  fatal (the baked-in test plug-in still runs).
+  fatal (the baked-in test plug-in still runs). The share is always the
+  plug-in's own payload directory (resolveGuestPlugin in clap_entry.cpp),
+  so guest writes stay inside that tree on the host.
 - Third transport (RAM-backed, for qemu without ivshmem: macOS): the
   whole guest RAM is a host-visible backing file
   (`-machine virt,memory-backend=mem` + `memory-backend-file,share=on`).

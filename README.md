@@ -216,8 +216,9 @@ they were built with, on any host with qemu-user.
 - `tests/vm-test.sh GUEST_IMAGE_DIR`: the system-VM path: boots an aarch64
   guest under qemu-system-aarch64 with an ivshmem shared region and runs the
   same bridge test suite through the polling transport. The test plug-in
-  reaches the guest through the same read-only 9p share (`/plugins`) the
-  Windows front-end uses for installed plug-ins. Build the image with
+  reaches the guest through the same read-write 9p share (`/plugins`, the
+  plug-in's own payload tree) the Windows front-end uses for installed
+  plug-ins. Build the image with
   `tools/build-guest-image.sh [OUTDIR]` (default `build/guest-image/`;
   downloads the Debian arm64 kernel, cross-compiles `tools/guest/init.c`
   and `tools/guest/cab_shm.c` against that kernel's headers, packs the
@@ -247,6 +248,10 @@ they were built with, on any host with qemu-user.
   `clap_frontend_clap_test` (front-end level: ids, ranges, text
   conversion, note ports, latency/tail, lossless note events, state round
   trip) against `tests/clap_test_plugin.c`, an aarch64 CLAP fixture.
+- `tests/sandbox-test.sh` (also run by `./build.sh test`): proves the
+  write confinement end to end — a probe binary exec'd as the bridge
+  child attempts writes inside and outside the confined tree and reports
+  what the kernel denied; skips on kernels without Landlock.
 - `./build.sh wintest GUEST_IMAGE_DIR`: the same suite through the **Win32
   transport under Wine**: the MinGW `win-test.exe` maps the backing file with
   `CreateFileMapping`, launches the guest via `CreateProcess` and spins on
@@ -323,7 +328,7 @@ guest image, cab-manager and an `install.bat`. On the Windows machine:
    `%LOCALAPPDATA%\ClapARMBridge` (runtime, plugins, cache, registry).
 3. Rescan the DAW's plug-in list. The first load boots the guest (a few
    seconds); each plug-in instance runs its own VM, and the guest mounts
-   the installed plug-ins read-only over 9p at `/plugins`.
+   the plug-in's own payload directory read-write over 9p at `/plugins`.
 
 ### macOS
 
@@ -489,6 +494,7 @@ export CAB_SYSROOT=$PWD/build/aarch64-sysroot           # default: /usr/aarch64-
 export CAB_BRIDGE=$PWD/build/x86_64/bridge_aarch64      # default: next to the .clap
 ```
 
+
 Then install `clap-arm64-bridge.clap` into the DAW's CLAP path
 (`~/.clap/` for Bitwig) and rescan. The DAW shows the bridged plug-in's
 parameters in its generic plug-in UI.
@@ -542,6 +548,25 @@ builds it and uploads it as an artifact.
 
 ## Known limitations
 
+- **Plug-in writes are confined to the plug-in's own payload tree.** On
+  every platform a bridged plug-in may write only inside the directory
+  tree it ships in (its payload directory, data subdirectories
+  included): the VM transports export exactly that directory read-write
+  over 9p at `/plugins`, and the Linux qemu-user transport confines the
+  bridge child with Landlock (write-class accesses only; reads, directory
+  listings and exec stay unrestricted; verified end to end by
+  `tests/sandbox-test.sh`). A plug-in that insists on writing elsewhere
+  (e.g. `$HOME`) fails there; set `CAB_SANDBOX=0` to disable the Linux
+  sandbox (kernels without Landlock, e.g. EL8's 4.18, degrade to no
+  sandbox with a warning). Boundaries: the confined tree is the payload's
+  parent directory, so an ad-hoc `CAB_PLUGIN` inside a shared directory
+  exposes sibling files to writes (cab-manager installs use per-plug-in
+  directories); install-time plug-in description runs unconfined; on the
+  VM transports a plug-in cannot see sibling plug-ins' directories, so
+  catalog `depends` chains that read a dependency's files do not work
+  there yet. Shipped files stay writable inside the tree; making them
+  read-only is possible hardening, not done (it would break plug-ins
+  that update their own data files).
 - **The RAM-backed transport is not implemented on Windows**: the Win32
   `BridgeInstance` rejects it (Windows uses ivshmem). macOS uses it;
   the minimal Windows qemu patch path (below) would use it instead of

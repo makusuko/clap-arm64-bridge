@@ -73,7 +73,7 @@ LAUNCH="$LAUNCH -display none -serial file:$WORK/serial.log -nic none -no-reboot
 LAUNCH="$LAUNCH -kernel $WORK/vmlinuz -initrd $WORK/initramfs.cpio.gz"
 LAUNCH="$LAUNCH -append \"console=ttyAMA0 cab_shm panic=-1\""
 LAUNCH="$LAUNCH -object memory-backend-file,id=mem,size=$RAM_BYTES,mem-path=$SHM,share=on"
-LAUNCH="$LAUNCH -virtfs local,path=$WORK/plugdir,mount_tag=plugins,security_model=none,readonly=on"
+LAUNCH="$LAUNCH -virtfs local,path=$WORK/plugdir,mount_tag=plugins,security_model=none"
 LAUNCH="$LAUNCH -virtfs local,path=$WORK/ctldir,mount_tag=cabctl,security_model=none"
 
 # Serial wake: two localhost UDP ports for the virtconsole chardev.

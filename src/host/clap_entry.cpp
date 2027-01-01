@@ -172,12 +172,12 @@ static void applyEnv(const char* name, std::string& field)
 /* ---- system-VM transport (Windows: ivshmem, macOS: RAM-backed) ----
  * With a runtime dir configured, the front-end launches qemu-system-
  * aarch64 itself: the guest image boots the same bridge_aarch64, and
- * installed plug-ins reach the guest through a read-only 9p share
- * mounted at /plugins. Windows shares the block through an ivshmem BAR
- * backed by a per-instance temp file; macOS qemu has no ivshmem, so the
- * whole guest RAM is the backing file and the guest's cab_shm.ko carves
- * the block out of it (tools/guest/cab_shm.c), handing its physical
- * address back through a rw 9p control share. */
+ * the plug-in reaches the guest through a read-write 9p share of its
+ * own payload directory mounted at /plugins. Windows shares the block
+ * through an ivshmem BAR backed by a per-instance temp file; macOS qemu
+ * has no ivshmem, so the whole guest RAM is the backing file and the
+ * guest's cab_shm.ko carves the block out of it (tools/guest/cab_shm.c),
+ * handing its physical address back through a rw 9p control share. */
 struct VmLaunch {
     std::string shmPath;
     std::string guestPluginPath;
@@ -190,12 +190,15 @@ struct VmLaunch {
     std::string tempDir;  /* per-instance dir, removed when the bridge dies */
 };
 
-#if defined(_WIN32) || defined(__APPLE__)
 static std::string pathDir(const std::string& p)
 {
     size_t slash = p.find_last_of("\\/");
-    return slash == std::string::npos ? "." : p.substr(0, slash);
+    if (slash == std::string::npos)
+        return ".";
+    return slash == 0 ? p.substr(0, 1) : p.substr(0, slash);
 }
+
+#if defined(_WIN32) || defined(__APPLE__)
 
 /* QEMU's key=value suboption syntax separates values on commas; a
  * literal comma is written as ,, (qemu keyval grammar). */
@@ -239,35 +242,18 @@ static void addWakeArgs(VmLaunch& vm)
 }
 
 /* Maps the host plug-in path to its in-guest path and the host directory
- * to export as the "plugins" share. Installed plug-ins live under
- * <root>/plugins (exported read-only at /plugins); a plug-in outside
- * that root (CAB_PLUGIN override) exports its own containing directory
- * under the same tag, so the guest path stays /plugins/<name>. */
-static void resolveGuestPlugin(VmLaunch& vm, const std::string& pluginPath,
-                               const std::string& pluginsRoot)
+ * to export as the "plugins" share. The share is always the plug-in's
+ * own payload directory (the tree the payload ships, data
+ * subdirectories included), mounted read-write at /plugins: a plug-in
+ * may write inside its own tree and nowhere else on the host, the same
+ * confinement the qemu-user transport applies via Landlock. The guest
+ * path is /plugins/<file name>. */
+static void resolveGuestPlugin(VmLaunch& vm, const std::string& pluginPath)
 {
-    bool inside = false;
-    std::string rel;
-    for (char sep : {'/', '\\'}) {
-        std::string root = pluginsRoot + sep; /* boundary-checked prefix */
-        if (pluginPath.compare(0, root.size(), root) == 0) {
-            rel = pluginPath.substr(root.size());
-            inside = true;
-            break;
-        }
-    }
-    if (inside) {
-        for (char& c : rel)
-            if (c == '\\')
-                c = '/';
-        vm.shareDir = pluginsRoot;
-        vm.guestPluginPath = "/plugins/" + rel;
-    } else {
-        size_t slash = pluginPath.find_last_of("\\/");
-        vm.shareDir = slash == std::string::npos ? "." : pluginPath.substr(0, slash);
-        vm.guestPluginPath = "/plugins/" +
-            (slash == std::string::npos ? pluginPath : pluginPath.substr(slash + 1));
-    }
+    size_t slash = pluginPath.find_last_of("\\/");
+    vm.shareDir = slash == std::string::npos ? "." : pluginPath.substr(0, slash);
+    vm.guestPluginPath = "/plugins/" +
+        (slash == std::string::npos ? pluginPath : pluginPath.substr(slash + 1));
 }
 #endif
 
@@ -319,9 +305,9 @@ static VmLaunch vmSetup()
     }
     CloseHandle(f);
     const std::string& rt = g_settings.runtime;
-    /* Installed plug-ins live in <root>\plugins next to the runtime dir;
-     * the guest sees them read-only at /plugins. */
-    resolveGuestPlugin(vm, g_settings.pluginPath, pathDir(rt) + "\\plugins");
+    /* The guest sees the plug-in's own payload directory read-write at
+     * /plugins (writes stay inside that tree). */
+    resolveGuestPlugin(vm, g_settings.pluginPath);
 
     /* panic=-1 + -no-reboot: a guest kernel panic reboots at once and
      * qemu exits instead of resetting; a reset would re-run the
@@ -338,7 +324,7 @@ static VmLaunch vmSetup()
         "-object", "memory-backend-file,id=shm,mem-path=" + qemuKV(vm.shmPath) +
                    ",size=" + std::to_string(region) + ",share=on",
         "-device", "ivshmem-plain,memdev=shm",
-        "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none,readonly=on",
+        "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none",
     };
     addWakeArgs(vm);
     return vm;
@@ -393,9 +379,9 @@ static VmLaunch vmSetup()
             throw std::runtime_error("clap-arm64-bridge: cannot create the ctl share dir");
 
         const std::string& rt = g_settings.runtime;
-        /* Installed plug-ins live in <root>/plugins next to the runtime
-         * dir; the guest sees them read-only at /plugins. */
-        resolveGuestPlugin(vm, g_settings.pluginPath, pathDir(rt) + "/plugins");
+        /* The guest sees the plug-in's own payload directory read-write
+         * at /plugins (writes stay inside that tree). */
+        resolveGuestPlugin(vm, g_settings.pluginPath);
 
         /* Prefer the runtime dir's qemu; fall back to PATH (Homebrew)
          * when the install script did not copy one in. */
@@ -425,7 +411,7 @@ static VmLaunch vmSetup()
             "-append", "console=ttyAMA0 cab_shm panic=-1",
             "-object", "memory-backend-file,id=mem,mem-path=" + qemuKV(vm.shmPath) +
                        ",size=" + std::to_string(kGuestRamBytes) + ",share=on",
-            "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none,readonly=on",
+            "-virtfs", "local,path=" + qemuKV(vm.shareDir) + ",mount_tag=plugins,security_model=none",
             "-virtfs", "local,path=" + qemuKV(vm.tempDir + "/ctl") + ",mount_tag=cabctl,security_model=none",
         };
         addWakeArgs(vm);
@@ -492,7 +478,10 @@ static cab::BridgeInstance* makeBridge(std::string& guestPath, std::string& vmTe
     }
 #endif
     guestPath = g_settings.pluginPath;
-    return new cab::BridgeInstance(g_settings.qemu, g_settings.sysroot, g_settings.bridgeBin);
+    /* qemu-user shares the host filesystem: confine the child's writes
+     * to the plug-in's own payload directory (Landlock, pre-exec). */
+    return new cab::BridgeInstance(g_settings.qemu, g_settings.sysroot, g_settings.bridgeBin,
+                                   "", {}, 0, "", 0, 0, pathDir(g_settings.pluginPath));
 }
 
 const char* const pluginFeatures[] = {
@@ -1875,6 +1864,25 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     applyEnv("CAB_TYPE", s.type);
     applyEnv("CAB_DESCRIPTION", s.description);
     applyEnv("CAB_RUNTIME", s.runtime);
+    /* A relative plugin path would make the write-confinement directory
+     * (and the VM share) relative to the DAW's cwd — often $HOME.
+     * Resolve it against the cwd once, here. */
+    if (!s.pluginPath.empty() && s.pluginPath[0] != '/'
+#ifdef _WIN32
+        && !(s.pluginPath.size() > 2 && s.pluginPath[1] == ':')
+#endif
+        ) {
+#ifdef _WIN32
+        char cwd[MAX_PATH];
+        DWORD n = GetCurrentDirectoryA(MAX_PATH, cwd);
+        if (n > 0 && n < MAX_PATH)
+            s.pluginPath = std::string(cwd) + "\\" + s.pluginPath;
+#else
+        char cwd[4096];
+        if (getcwd(cwd, sizeof cwd))
+            s.pluginPath = std::string(cwd) + "/" + s.pluginPath;
+#endif
+    }
     if (s.qemu.empty()) s.qemu = "qemu-aarch64";
     if (s.sysroot.empty()) s.sysroot = "/usr/aarch64-linux-gnu";
     if (s.bridgeBin.empty()) s.bridgeBin = ownDir() + "/bridge_aarch64";

@@ -95,8 +95,20 @@ int main(int argc, char** argv)
     if (const char* wp = getenv("CAB_WAKE_PORT")) wakePort = (uint16_t)atoi(wp);
     if (const char* rp = getenv("CAB_READY_PORT")) readyPort = (uint16_t)atoi(rp);
 
+    /* qemu-user mode (no launchCmd): confine the child's writes to the
+     * plug-in's own payload directory (Landlock, pre-exec). VM mode
+     * ignores the directory (the 9p share is the write boundary) and
+     * argv[4] is an in-guest path there. */
+    std::string sandboxDir;
+    if (launchCmd.empty()) {
+        std::string p = argv[4];
+        size_t slash = p.find_last_of("\\/");
+        sandboxDir = slash == std::string::npos ? "."
+                     : slash == 0 ? p.substr(0, 1) : p.substr(0, slash);
+    }
     cab::BridgeInstance bridge(argv[1], argv[2], argv[3], shmPath, launchCmd,
-                               ramBase, shmAddrFile, wakePort, readyPort);
+                               ramBase, shmAddrFile, wakePort, readyPort,
+                               sandboxDir);
     cab::BridgeInfo info;
     if (!bridge.open(argv[4], info)) {
         fprintf(stderr, "FAIL: open(%s)\n", argv[4]);

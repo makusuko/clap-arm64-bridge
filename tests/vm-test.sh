@@ -21,7 +21,8 @@
 # The test plug-ins reach the guest through the same 9p share the
 # Windows front-end uses for installed plug-ins: the host stages
 # build/aarch64/test_gain.so (VST2) and build/aarch64/test_gain.clap
-# (CLAP) into a directory shared read-only at /plugins, and the bridge
+# (CLAP) into a directory shared read-write at /plugins (the plug-in's
+# own payload tree; writes stay inside it), and the bridge
 # opens /plugins/test_gain.so resp. /plugins/test_gain.clap.
 #
 # Usage: tests/vm-test.sh GUEST_IMAGE_DIR
@@ -77,7 +78,7 @@ LAUNCH="$LAUNCH -kernel $WORK/vmlinuz -initrd $WORK/initramfs.cpio.gz"
 LAUNCH="$LAUNCH -append \"console=ttyAMA0 panic=-1\""
 LAUNCH="$LAUNCH -object memory-backend-file,id=shm,mem-path=$SHM,size=$SIZE,share=on"
 LAUNCH="$LAUNCH -device ivshmem-plain,memdev=shm"
-LAUNCH="$LAUNCH -virtfs local,path=$WORK/plugdir,mount_tag=plugins,security_model=none,readonly=on"
+LAUNCH="$LAUNCH -virtfs local,path=$WORK/plugdir,mount_tag=plugins,security_model=none"
 
 # Serial wake: two localhost UDP ports for the virtconsole chardev.
 # A helper holds both sockets bound until just before the launch, so

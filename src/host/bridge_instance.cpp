@@ -71,6 +71,138 @@ static std::string resolveQemu(const std::string& qemu)
     return qemu; /* not found: let execlp fail and the child exit */
 }
 
+#ifdef __linux__
+/* Landlock UAPI (linux/landlock.h), defined locally: the packaging
+ * builds compile on EL8, whose kernel headers predate Landlock. The
+ * syscall numbers are the asm-generic ones (x86_64 and aarch64 agree).
+ * Bit values verified against the kernel UAPI header and empirically
+ * (bit 3 restricts readdir, bit 14 restricts truncate). */
+#ifndef __NR_landlock_create_ruleset
+#define __NR_landlock_create_ruleset 444
+#define __NR_landlock_add_rule 445
+#define __NR_landlock_restrict_self 446
+#endif
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+#define CAB_LL_RULE_PATH_BENEATH 1
+#define CAB_LL_RULESET_VERSION 1u
+struct cab_ll_ruleset_attr {
+    uint64_t handled_access_fs;
+};
+struct cab_ll_path_beneath_attr {
+    uint64_t allowed_access;
+    int32_t parent_fd;
+};
+/* Access-right bits (linux/landlock.h). Read rights (READ_FILE bit 2,
+ * READ_DIR bit 3) and EXECUTE (bit 0) are deliberately NOT handled, so
+ * reads, directory listings and exec stay unrestricted. REFER exists
+ * from ABI 2 (Linux 5.19), TRUNCATE from ABI 3 (Linux 6.2); gating them
+ * on the queried ABI keeps ruleset creation from failing with EINVAL on
+ * older kernels. */
+enum {
+    CAB_LL_WRITE_FILE  = 1u << 1,
+    CAB_LL_REMOVE_DIR  = 1u << 4,
+    CAB_LL_REMOVE_FILE = 1u << 5,
+    CAB_LL_MAKE_CHAR   = 1u << 6,
+    CAB_LL_MAKE_DIR    = 1u << 7,
+    CAB_LL_MAKE_REG    = 1u << 8,
+    CAB_LL_MAKE_SOCK   = 1u << 9,
+    CAB_LL_MAKE_FIFO   = 1u << 10,
+    CAB_LL_MAKE_BLOCK  = 1u << 11,
+    CAB_LL_MAKE_SYM    = 1u << 12,
+    CAB_LL_REFER       = 1u << 13, /* ABI 2 */
+    CAB_LL_TRUNCATE    = 1u << 14, /* ABI 3 */
+};
+
+/* Builds the write-confinement ruleset for the qemu-user child in the
+ * PARENT (before fork): the fork child of a possibly multithreaded DAW
+ * then only needs two raw syscalls (prctl + restrict_self, both
+ * async-signal-safe) between fork and exec — no malloc, stdio or getenv
+ * in the child. The ruleset fd alone confers nothing; only
+ * restrict_self in the child activates it. Returns the ruleset fd
+ * (CLOEXEC: used pre-exec only, never leaks into qemu), or -1 when the
+ * sandbox is off (disabled, unsupported kernel, or setup failure — each
+ * with a warning; the bridge must keep working unconfined rather than
+ * fail to launch). dir is the plug-in's payload directory; extraFile
+ * (the polling transport's shared file, which the guest opens itself)
+ * gets its own rule with file-only rights — a rule on a regular file is
+ * accepted when it grants only file rights (verified: directory rights
+ * in the mask make add_rule fail with EINVAL). /dev/null gets a
+ * best-effort WRITE_FILE rule so plug-ins using popen/system with
+ * redirects keep working. */
+static int setupWriteSandbox(const std::string& dir, const std::string& extraFile)
+{
+    if (dir.empty())
+        return -1;
+    const char* env = getenv("CAB_SANDBOX");
+    if (env && (!strcmp(env, "0") || !strcmp(env, "no")
+                || !strcmp(env, "false") || !strcmp(env, "off")))
+        return -1;
+    long abi = syscall(__NR_landlock_create_ruleset, nullptr, 0, CAB_LL_RULESET_VERSION);
+    if (abi < 0) {
+        fprintf(stderr, "clap-arm64-bridge: Landlock unavailable (%s); "
+                "plug-in writes are not confined\n", strerror(errno));
+        return -1;
+    }
+    uint64_t mask = CAB_LL_WRITE_FILE | CAB_LL_REMOVE_DIR | CAB_LL_REMOVE_FILE
+                  | CAB_LL_MAKE_CHAR | CAB_LL_MAKE_DIR | CAB_LL_MAKE_REG
+                  | CAB_LL_MAKE_SOCK | CAB_LL_MAKE_FIFO | CAB_LL_MAKE_BLOCK
+                  | CAB_LL_MAKE_SYM;
+    if (abi >= 2)
+        mask |= CAB_LL_REFER;
+    if (abi >= 3)
+        mask |= CAB_LL_TRUNCATE;
+    uint64_t fileMask = CAB_LL_WRITE_FILE;
+    if (abi >= 3)
+        fileMask |= CAB_LL_TRUNCATE;
+    cab_ll_ruleset_attr attr{ mask };
+    int ruleset = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof attr, 0);
+    if (ruleset < 0) {
+        fprintf(stderr, "clap-arm64-bridge: Landlock ruleset failed (%s); "
+                "plug-in writes are not confined\n", strerror(errno));
+        return -1;
+    }
+    fcntl(ruleset, F_SETFD, FD_CLOEXEC);
+    /* Any rule failure on the payload dir or the shared file aborts the
+     * sandbox (never restrict with a partial ruleset): the bridge must
+     * keep working, the warning says the confinement is off. */
+    int err = 0;
+    struct { const char* path; uint64_t rights; int fatal; } rules[3] = {
+        { dir.c_str(), mask, 1 },
+        { nullptr, fileMask, 1 }, /* extraFile, filled below */
+        { "/dev/null", CAB_LL_WRITE_FILE, 0 }, /* best effort */
+    };
+    std::string extraCopy = extraFile;
+    if (!extraCopy.empty())
+        rules[1].path = extraCopy.c_str();
+    for (auto& r : rules) {
+        if (!r.path || !*r.path)
+            continue;
+        int fd = open(r.path, O_PATH | O_CLOEXEC);
+        if (fd < 0) {
+            if (r.fatal) { err = errno; break; }
+            continue;
+        }
+        cab_ll_path_beneath_attr beneath{ r.rights, fd };
+        if (syscall(__NR_landlock_add_rule, ruleset, CAB_LL_RULE_PATH_BENEATH,
+                    &beneath, 0) != 0 && r.fatal)
+            err = errno;
+        close(fd);
+        if (err)
+            break;
+    }
+    if (err) {
+        fprintf(stderr, "clap-arm64-bridge: Landlock setup failed (%s); "
+                "plug-in writes are not confined\n", strerror(err));
+        close(ruleset);
+        return -1;
+    }
+    return ruleset;
+}
+
+#endif /* __linux__ */
+
 struct BridgeInstance::Impl {
     std::string qemu, sysroot, bridgeBin, shmPath;
     std::vector<std::string> launchCmd;
@@ -101,12 +233,15 @@ struct BridgeInstance::Impl {
     Impl(const std::string& q, const std::string& s, const std::string& b,
          const std::string& shm, const std::vector<std::string>& cmd,
          uint64_t ramBase, const std::string& addrFile, uint16_t wakePort,
-         uint16_t readyPort)
+         uint16_t readyPort, const std::string& sandboxDir)
         : qemu(resolveQemu(q)), sysroot(s), bridgeBin(b), shmPath(shm),
           launchCmd(cmd), poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty()),
           ramMode(!addrFile.empty()), ramBase(ramBase), shmAddrFile(addrFile),
           wakePort(wakePort), readyPort(readyPort)
     {
+#ifndef __linux__
+        (void)sandboxDir; /* write confinement is Linux-only (Landlock) */
+#endif
         if (!cmd.empty() && shm.empty())
             throw std::runtime_error("launchCmd requires a shared file path");
         if (ramMode && cmd.empty())
@@ -175,8 +310,18 @@ struct BridgeInstance::Impl {
             throw;
         }
 
+        /* Write confinement for the qemu-user child (Linux Landlock):
+         * the ruleset is built here in the parent so the fork child
+         * only needs raw syscalls (see setupWriteSandbox). VM launches
+         * (launchCmd) are confined through the 9p share instead. */
+        int sandboxFd = -1;
+#ifdef __linux__
+        if (launchCmd.empty())
+            sandboxFd = setupWriteSandbox(sandboxDir, poll ? shmPath : "");
+#endif
         pid = fork();
         if (pid < 0) {
+            if (sandboxFd >= 0) ::close(sandboxFd);
             if (sh) munmap(sh, sizeof(BridgeShared));
             if (wakeFd >= 0) { ::close(wakeFd); wakeFd = -1; }
             ::close(fd);
@@ -192,6 +337,31 @@ struct BridgeInstance::Impl {
              * the shared file itself via --map PATH. */
 #ifndef __APPLE__
             prctl(PR_SET_PDEATHSIG, SIGKILL); /* Linux-only; macOS has no equivalent */
+#endif
+#ifdef __linux__
+            if (sandboxFd >= 0) {
+                /* Async-signal-safe only between fork and exec: raw
+                 * syscalls, no malloc/stdio/getenv (the DAW may be
+                 * multithreaded and hold those locks at fork time). */
+                if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || syscall(__NR_landlock_restrict_self, sandboxFd, 0) != 0) {
+                    const char msg[] = "clap-arm64-bridge: Landlock restrict failed; "
+                                       "plug-in writes are not confined\n";
+                    (void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+                }
+                ::close(sandboxFd);
+                /* fd hygiene: drop every inherited descriptor except the
+                 * memfd, so the guest cannot write through a DAW file
+                 * descriptor inherited across fork (Landlock mediates
+                 * open-time lookups only, not writes through existing
+                 * fds). close_range exists on every Landlock kernel
+                 * (5.9 < 5.13). */
+                long keep = poll ? -1 : (long)fd;
+                if (keep > 3)
+                    syscall(__NR_close_range, 3u, (unsigned)keep - 1, 0u);
+                unsigned lo = keep >= 3 ? (unsigned)keep + 1 : 3u;
+                syscall(__NR_close_range, lo, ~0u, 0u);
+            }
 #endif
             if (!launchCmd.empty()) {
                 /* System-VM launch (qemu-system-aarch64 & co): exec the
@@ -212,6 +382,10 @@ struct BridgeInstance::Impl {
             }
             _exit(127);
         }
+#ifdef __linux__
+        if (sandboxFd >= 0)
+            ::close(sandboxFd); /* parent copy; the child used its own */
+#endif
         if (ramMode) {
             /* The guest carves the block out of its RAM only after
              * boot, so the mapping happens here, post-launch. */
@@ -504,7 +678,7 @@ struct BridgeInstance::Impl {
     Impl(const std::string& q, const std::string& s, const std::string& b,
          const std::string& shm, const std::vector<std::string>& cmd,
          uint64_t /*ramBase*/, const std::string& addrFile, uint16_t wakePort,
-         uint16_t readyPort)
+         uint16_t readyPort, const std::string& /*sandboxDir: POSIX qemu-user only*/)
         : poll(!shm.empty() || !cmd.empty()), vmMode(!cmd.empty()), shmPath(shm),
           wakePort(wakePort), readyPort(readyPort)
     {
@@ -743,9 +917,10 @@ BridgeInstance::BridgeInstance(const std::string& qemu, const std::string& sysro
                                const std::string& bridgeBin, const std::string& shmPath,
                                const std::vector<std::string>& launchCmd,
                                uint64_t ramBase, const std::string& shmAddrFile,
-                               uint16_t wakePort, uint16_t readyPort)
+                               uint16_t wakePort, uint16_t readyPort,
+                               const std::string& sandboxDir)
     : impl_(new Impl(qemu, sysroot, bridgeBin, shmPath, launchCmd, ramBase, shmAddrFile,
-                     wakePort, readyPort))
+                     wakePort, readyPort, sandboxDir))
 {
 }
 

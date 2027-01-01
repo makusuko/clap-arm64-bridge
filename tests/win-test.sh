@@ -22,8 +22,8 @@
 # /init, /bridge_aarch64, the runtime libs and the 9p module chain) and
 # size.txt -- the same image tests/vm-test.sh uses; build it with
 # tools/build-guest-image.sh. The test plug-in reaches the guest through
-# the same read-only 9p share (/plugins) the Windows front-end uses for
-# installed plug-ins.
+# the same read-write 9p share (/plugins, the plug-in's own payload
+# tree) the Windows front-end uses for installed plug-ins.
 #
 # Usage: tests/win-test.sh GUEST_IMAGE_DIR
 set -u
@@ -133,7 +133,7 @@ LAUNCH="$LAUNCH -kernel $(Z "$WORK/vmlinuz") -initrd $(Z "$WORK/initramfs.cpio.g
 LAUNCH="$LAUNCH -append \"console=ttyAMA0 panic=-1\""
 LAUNCH="$LAUNCH -object memory-backend-file,id=shm,mem-path=$(Z "$SHM"),size=$SIZE,share=on"
 LAUNCH="$LAUNCH -device ivshmem-plain,memdev=shm"
-LAUNCH="$LAUNCH -virtfs local,path=$(Z "$WORK/plugdir"),mount_tag=plugins,security_model=none,readonly=on"
+LAUNCH="$LAUNCH -virtfs local,path=$(Z "$WORK/plugdir"),mount_tag=plugins,security_model=none"
 
 # Serial wake: two localhost UDP ports for the virtconsole chardev.
 # A helper holds both sockets bound until just before the launch, so

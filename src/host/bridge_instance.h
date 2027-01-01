@@ -75,12 +75,21 @@ public:
      * share); the host maps the block at <phys - ramBase> once the
      * address appears and publishes the bridge magic. Requires
      * launchCmd; shmAddrFile must be a fresh path per instance (the
-     * constructor unlinks a stale one). Not implemented on Windows. */
+     * constructor unlinks a stale one). Not implemented on Windows.
+     * sandboxDir: qemu-user transports only (empty launchCmd). When
+     * non-empty, the bridge child is confined pre-exec (Linux Landlock)
+     * so every write-class filesystem access stays beneath this
+     * directory (the plug-in's own payload tree); reads stay
+     * unrestricted. Empty disables the sandbox; CAB_SANDBOX=0 also
+     * disables it; kernels without Landlock degrade to no sandbox with
+     * a warning. Ignored for system-VM launches (the 9p share is the
+     * write boundary there) and on non-Linux hosts. */
     BridgeInstance(const std::string& qemu, const std::string& sysroot,
                    const std::string& bridgeBin, const std::string& shmPath = "",
                    const std::vector<std::string>& launchCmd = {},
                    uint64_t ramBase = 0, const std::string& shmAddrFile = "",
-                   uint16_t wakePort = 0, uint16_t readyPort = 0);
+                   uint16_t wakePort = 0, uint16_t readyPort = 0,
+                   const std::string& sandboxDir = "");
     /* Serial wake (polling transports): the VM's virtconsole chardev
      * is a UDP socket on localhost — qemu binds wakePort (localport)
      * and connects to readyPort (remote), so it only accepts datagrams

@@ -58,6 +58,8 @@ build_local() {
         -o build/x86_64/clap_frontend_clap_test tests/clap_frontend_clap_test.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
         -o build/x86_64/state_tool tests/state_tool.cpp -ldl
+    "$CC" -O2 -Wall -Wextra \
+        -o build/x86_64/sandbox_probe tests/sandbox_probe.c
     # The .clap looks for bridge_aarch64 next to itself by default.
     cp build/aarch64/bridge_aarch64 build/x86_64/bridge_aarch64
     echo "== protocol layout check (x86_64 vs aarch64) =="
@@ -102,6 +104,8 @@ run_tests() {
     ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap
     echo "== state transfer round trip =="
     ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
+    echo "== write confinement (Landlock sandbox) =="
+    tests/sandbox-test.sh
     echo "== bridge end-to-end test (CLAP guest) =="
     ./build/x86_64/test_host_clap "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
         "$PWD/build/aarch64/test_gain.clap"

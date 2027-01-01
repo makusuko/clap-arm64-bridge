@@ -96,9 +96,10 @@ def platform_layout(platform, root=None, env=None):
                 "lock_file": data / ".cab-manager.lock",
             }
         data = home / ".local" / "share" / "clap-arm64-bridge"
-        # On nt the front-end shares pathDir(runtime) + "\\plugins" with
-        # the guest, so runtime and plugins must be siblings under --root
-        # too (the plain layout keeps runtime_dir == data_dir on posix).
+        # On nt the front-end finds qemu/vmlinuz/initramfs in the runtime
+        # dir next to the plugins dir, so runtime and plugins must be
+        # siblings under --root too (the plain layout keeps
+        # runtime_dir == data_dir on posix).
         runtime_dir = data / "runtime" if platform == "nt" else data
         return {
             "clap_dir": home / ".clap",

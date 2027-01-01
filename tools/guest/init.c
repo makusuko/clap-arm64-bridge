@@ -80,7 +80,9 @@ static void setup_9p(void)
     for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++)
         load_module(mods[i]);
     mkdir("/plugins", 0755);
-    if (mount("plugins", "/plugins", "9p", MS_RDONLY,
+    /* Read-write: the share is the plug-in's own payload directory, so
+     * plug-in writes stay inside that tree on the host. */
+    if (mount("plugins", "/plugins", "9p", 0,
               "trans=virtio,version=9p2000.L,msize=262144") < 0)
         printf("init: WARNING: 9p mount failed: %s (installed plug-ins unavailable)\n",
                strerror(errno));
