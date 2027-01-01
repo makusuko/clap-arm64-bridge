@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# clap-arm64-bridge -- run aarch64 VST2 plug-ins on a foreign-arch host.
+# clap-arm64-bridge -- run aarch64 and armv7 VST2/CLAP plug-ins on a
+# foreign-arch host.
 #
 # Usage:
 #   ./build.sh          auto: inside podman (Debian bookworm) when the local
@@ -19,7 +20,9 @@ cd "$(dirname "$0")"
 CXX="${CXX:-g++}"
 CC="${CC:-gcc}"
 AARCH64_CC="${AARCH64_CC:-aarch64-linux-gnu-gcc}"
+ARMV7_CC="${ARMV7_CC:-arm-linux-gnueabihf-gcc}"
 QEMU="${CAB_QEMU:-qemu-aarch64}"
+QEMU_ARM="${CAB_QEMU_ARM:-qemu-arm}"
 # The aarch64 library prefix qemu-user runs the bridge against. Prefer the
 # sysroot exported from the build container (build/aarch64-sysroot), so the
 # tests run the same libraries the binaries were built against.
@@ -32,6 +35,16 @@ if [ -z "${CAB_SYSROOT:-}" ]; then
 else
     SYSROOT="$CAB_SYSROOT"
 fi
+# Same for the armv7 (armhf) side.
+if [ -z "${CAB_SYSROOT_ARM:-}" ]; then
+    if [ -e "$PWD/build/armv7-sysroot/lib/ld-linux-armhf.so.3" ]; then
+        SYSROOT_ARM="$PWD/build/armv7-sysroot"
+    else
+        SYSROOT_ARM=/usr/arm-linux-gnueabihf
+    fi
+else
+    SYSROOT_ARM="$CAB_SYSROOT_ARM"
+fi
 
 build_local() {
     mkdir -p build/aarch64 build/x86_64
@@ -43,6 +56,22 @@ build_local() {
     "$AARCH64_CC" -O2 -Wall -Wextra -fPIC -shared -Ivendor/clap/include \
         -o build/aarch64/test_gain.clap tests/clap_test_plugin.c
     "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -o build/aarch64/layout_dump tests/layout_dump.c
+    if command -v "$ARMV7_CC" >/dev/null; then
+        echo "== armv7 side (runs under qemu-arm) =="
+        mkdir -p build/armv7
+        "$ARMV7_CC" -O2 -Wall -Wextra -Iinclude -Isrc/bridge -Ivendor/clap/include \
+            -o build/armv7/bridge_armv7 \
+            src/bridge/bridge_main.c src/bridge/bridge_clap.c -ldl
+        "$ARMV7_CC" -O2 -Wall -Wextra -fPIC -shared -Iinclude -o build/armv7/test_gain.so tests/test_plugin.c
+        "$ARMV7_CC" -O2 -Wall -Wextra -fPIC -shared -Ivendor/clap/include \
+            -o build/armv7/test_gain.clap tests/clap_test_plugin.c
+        "$ARMV7_CC" -O2 -Wall -Wextra -Iinclude -o build/armv7/layout_dump tests/layout_dump.c
+    else
+        echo "== armv7 side skipped ($ARMV7_CC not found) =="
+        # Drop stale armv7 binaries: packaging must never ship a bridge
+        # built from older sources next to a fresh front-end.
+        rm -rf build/armv7
+    fi
     echo "== x86_64 side (native) =="
     "$CC" -O2 -Wall -Wextra -fPIC -shared -Iinclude -o build/x86_64/test_gain.so tests/test_plugin.c
     "$CC" -O2 -Wall -Wextra -Iinclude -o build/x86_64/layout_dump tests/layout_dump.c
@@ -64,11 +93,18 @@ build_local() {
         -o build/x86_64/sandbox_probe tests/sandbox_probe.c
     # The .clap looks for bridge_aarch64 next to itself by default.
     cp build/aarch64/bridge_aarch64 build/x86_64/bridge_aarch64
+    [ ! -f build/armv7/bridge_armv7 ] || cp build/armv7/bridge_armv7 build/x86_64/bridge_armv7
     echo "== protocol layout check (x86_64 vs aarch64) =="
     ./build/x86_64/layout_dump > build/layout_x86_64.txt
     "$QEMU" -L "$SYSROOT" ./build/aarch64/layout_dump > build/layout_aarch64.txt
     diff build/layout_x86_64.txt build/layout_aarch64.txt \
         && echo "layout identical on both architectures"
+    if [ -f build/armv7/layout_dump ]; then
+        echo "== protocol layout check (x86_64 vs armv7) =="
+        "$QEMU_ARM" -L "$SYSROOT_ARM" ./build/armv7/layout_dump > build/layout_armv7.txt
+        diff build/layout_x86_64.txt build/layout_armv7.txt \
+            && echo "layout identical on armv7 too"
+    fi
 }
 
 check_version_consistency() {
@@ -171,6 +207,69 @@ EOF
     echo "== state transfer round trip (CLAP guest) =="
     CAB_PLUGIN="$PWD/build/aarch64/test_gain.clap" \
         ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
+    if [ -x build/armv7/bridge_armv7 ] && command -v "$QEMU_ARM" >/dev/null; then
+        echo "== armv7 bridge end-to-end test (qemu-arm) =="
+        ./build/x86_64/test_host "$QEMU_ARM" "$SYSROOT_ARM" "$PWD/build/armv7/bridge_armv7" \
+            "$PWD/build/armv7/test_gain.so" "$PWD/build/x86_64/test_gain.so"
+        echo "== armv7 bridge end-to-end test (polling transport) =="
+        rm -f build/poll-shm-armv7.bin
+        ./build/x86_64/test_host "$QEMU_ARM" "$SYSROOT_ARM" "$PWD/build/armv7/bridge_armv7" \
+            "$PWD/build/armv7/test_gain.so" "$PWD/build/x86_64/test_gain.so" \
+            "$PWD/build/poll-shm-armv7.bin"
+        echo "== armv7 bridge end-to-end test (CLAP guest, qemu-arm) =="
+        ./build/x86_64/test_host_clap "$QEMU_ARM" "$SYSROOT_ARM" "$PWD/build/armv7/bridge_armv7" \
+            "$PWD/build/armv7/test_gain.clap"
+        echo "== armv7 guest --describe (VST2 + CLAP fixtures) =="
+        "$QEMU_ARM" -L "$SYSROOT_ARM" "$PWD/build/armv7/bridge_armv7" --describe \
+            "$PWD/build/armv7/test_gain.so" \
+            | grep -q "^description: Test Gain$" \
+            || { echo "FAIL: armv7 --describe VST2 description line" >&2; exit 1; }
+        "$QEMU_ARM" -L "$SYSROOT_ARM" "$PWD/build/armv7/bridge_armv7" --describe \
+            "$PWD/build/armv7/test_gain.clap" \
+            | grep -q "^description: Test plug-in for the CLAP guest mode$" \
+            || { echo "FAIL: armv7 --describe CLAP description line" >&2; exit 1; }
+        echo "== armv7 CLAP front-end test (config file driven) =="
+        cfgdir=$(mktemp -d)
+        cp ./build/x86_64/clap-arm64-bridge.clap "$cfgdir/wrapper.clap"
+        cp ./build/armv7/bridge_armv7 "$cfgdir/bridge_armv7"
+        cat > "$cfgdir/wrapper.clap.conf" <<EOF
+plugin = $PWD/build/armv7/test_gain.clap
+bridge = $cfgdir/bridge_armv7
+sysroot = $SYSROOT_ARM
+qemu = $QEMU_ARM
+clap_id = dev.clap-arm64-bridge.test-clap
+name = Config Driven
+type = instrument
+description = Own text from config
+EOF
+        env -u CAB_PLUGIN -u CAB_QEMU -u CAB_SYSROOT -u CAB_BRIDGE -u CAB_UID \
+            -u CAB_ID -u CAB_NAME -u CAB_RUNTIME -u CAB_CLAP_ID -u CAB_TYPE \
+            -u CAB_DESCRIPTION -u CAB_BRIDGE_VERSION -u CAB_ARCH \
+            ./build/x86_64/clap_host_test "$cfgdir/wrapper.clap" smoke \
+            | grep -q "description=\[arm32\] Own text from config" \
+            || { echo "FAIL: armv7 config-file-driven description" >&2; rm -rf "$cfgdir"; exit 1; }
+        # The explicit arch key wins over ELF detection: an aarch64
+        # payload with arch = armv7 still gets the [arm32] marker.
+        cat > "$cfgdir/wrapper.clap.conf" <<EOF
+plugin = $PWD/build/aarch64/test_gain.clap
+bridge = $PWD/build/aarch64/bridge_aarch64
+sysroot = $SYSROOT
+qemu = $QEMU
+arch = armv7
+clap_id = dev.clap-arm64-bridge.test-clap
+name = Config Driven
+description = Explicit arch key
+EOF
+        env -u CAB_PLUGIN -u CAB_QEMU -u CAB_SYSROOT -u CAB_BRIDGE -u CAB_UID \
+            -u CAB_ID -u CAB_NAME -u CAB_RUNTIME -u CAB_CLAP_ID -u CAB_TYPE \
+            -u CAB_DESCRIPTION -u CAB_BRIDGE_VERSION -u CAB_ARCH \
+            ./build/x86_64/clap_host_test "$cfgdir/wrapper.clap" smoke \
+            | grep -q "description=\[arm32\] Explicit arch key" \
+            || { echo "FAIL: explicit arch key precedence" >&2; rm -rf "$cfgdir"; exit 1; }
+        rm -rf "$cfgdir"
+    else
+        echo "== armv7 tests skipped (no build/armv7/bridge_armv7 or qemu-arm) =="
+    fi
 }
 
 build_manager() {
@@ -280,8 +379,9 @@ EOF
 # versioned shared libraries, drop headers, user-space binaries,
 # static libraries, dev symlinks and build-time-only runtimes.
 # Idempotent; safe to re-run on an already-trimmed sysroot.
+# Usage: trim_sysroot <dir>
 trim_sysroot() {
-    local s="$PWD/build/aarch64-sysroot"
+    local s="$1"
     [ -d "$s/lib" ] || return 0
     rm -rf "$s/bin" "$s/include"
     find "$s/lib" -maxdepth 1 -name '*.a' -delete
@@ -301,11 +401,14 @@ trim_sysroot() {
 build_podman() {
     podman build -t localhost/clap-arm64-bridge-build -f Containerfile .
     podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build ./build.sh local
-    # Export the aarch64 sysroot so ./build.sh test can run the bridged
+    # Export the sysroots so ./build.sh test can run the bridged
     # binaries on the host against the same libraries they were built with.
     podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build \
         bash -c 'rm -rf build/aarch64-sysroot && cp -r /usr/aarch64-linux-gnu build/aarch64-sysroot'
-    trim_sysroot
+    trim_sysroot "$PWD/build/aarch64-sysroot"
+    podman run --rm -v "$PWD":/src:Z -w /src localhost/clap-arm64-bridge-build \
+        bash -c 'rm -rf build/armv7-sysroot && cp -r /usr/arm-linux-gnueabihf build/armv7-sysroot'
+    trim_sysroot "$PWD/build/armv7-sysroot"
 }
 
 case "${1:-auto}" in

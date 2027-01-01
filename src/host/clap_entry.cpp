@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later
- * clap-arm64-bridge -- run aarch64 VST2 and CLAP plug-ins on a foreign-arch host.
+ * clap-arm64-bridge -- run aarch64 and armv7 VST2/CLAP plug-ins on a
+ * foreign-arch host.
  *
  * The CLAP front-end: a native x86_64 CLAP plug-in that hosts one
- * aarch64 plug-in (VST2 or CLAP, detected by the guest on OPEN) in a
- * qemu-user bridge process. The DAW sees a native CLAP; the audio runs
+ * aarch64 or armv7 plug-in (VST2 or CLAP, detected by the guest on OPEN)
+ * in a qemu-user bridge process. The DAW sees a native CLAP; the audio runs
  * emulated on the other side of the shared-memory protocol
  * (bridge_protocol.h). CLAP guests keep their own parameter ids,
  * ranges, note ids and state blobs; VST2 guests are translated
@@ -11,10 +12,14 @@
  *
  * Configuration, through environment variables (a bridged plug-in has
  * no GUI of its own to ask for paths yet):
- *   CAB_PLUGIN   path of the aarch64 VST2 .so to host (required)
- *   CAB_QEMU     qemu-aarch64 binary     (default: qemu-aarch64)
- *   CAB_SYSROOT  aarch64 library prefix  (default: /usr/aarch64-linux-gnu)
- *   CAB_BRIDGE   bridge executable      (default: bridge_aarch64 next to this .clap) */
+ *   CAB_PLUGIN   path of the aarch64/armv7 VST2 .so to host (required)
+ *   CAB_QEMU     qemu-user binary (default: qemu-aarch64, qemu-arm for armv7)
+ *   CAB_SYSROOT  library prefix (default: /usr/aarch64-linux-gnu,
+ *                /usr/arm-linux-gnueabihf for armv7)
+ *   CAB_BRIDGE   bridge executable (default: bridge_aarch64 next to this
+ *                .clap, bridge_armv7 for armv7)
+ *   CAB_ARCH     guest arch: aarch64 or armv7; when unset, the plug-in's
+ *                ELF header decides (aarch64 when undetectable) */
 #include <clap/clap.h>
 #include <clap/ext/audio-ports.h>
 #include <clap/ext/latency.h>
@@ -59,7 +64,7 @@
 
 /* Bump with every release; keep in sync with the host version string in
  * src/bridge/bridge_clap.c and packaging/build-packages.sh VERSION. */
-#define BRIDGE_VERSION "0.7.0"
+#define BRIDGE_VERSION "0.8.0"
 
 namespace {
 
@@ -95,9 +100,13 @@ std::string ownDir()
  * `<name>.clap.conf`, with `key = value` lines:
  *
  *   plugin = /abs/path/to/plugin.aarch64.so   (required)
- *   bridge = /abs/path/to/bridge_aarch64
- *   sysroot = /abs/path/to/aarch64/sysroot
- *   qemu = qemu-aarch64
+ *   arch = armv7               (guest arch: aarch64 or armv7; default:
+ *                               detected from the plug-in's ELF header)
+ *   bridge = /abs/path/to/bridge_aarch64   (default: bridge_aarch64 next
+ *                               to this .clap; bridge_armv7 for armv7)
+ *   sysroot = /abs/path/to/aarch64/sysroot (default: /usr/aarch64-linux-gnu;
+ *                               /usr/arm-linux-gnueabihf for armv7)
+ *   qemu = qemu-aarch64        (default: qemu-aarch64; qemu-arm for armv7)
  *   uid = 54365736            (the plug-in's real VST2 uniqueId, hex; makes
  *                              the CLAP plug-in id match the MPC identity so
  *                              projects transfer)
@@ -110,7 +119,7 @@ std::string ownDir()
  *                              fallback when the guest has no description)
  *   description = <text>      (the guest's own description, extracted by
  *                              cab-manager at install time; the front-end
- *                              prefixes it with "[arm64] ")
+ *                              prefixes it with "[arm64] " or "[arm32] ")
  *   runtime = C:\\...\\ClapARMBridge\\runtime   (Windows: dir with
  *                             qemu-system-aarch64.exe, vmlinuz,
  *                             initramfs.cpio.gz; selects the system-VM
@@ -127,7 +136,7 @@ std::string ownDir()
  * single-plug-in test setup working without any files. */
 struct Settings {
     std::string pluginPath, qemu, sysroot, bridgeBin, uid, clapId, id, name, runtime,
-        type, description, trace;
+        type, description, trace, arch;
 };
 
 static Settings g_settings;
@@ -139,6 +148,29 @@ static std::string trim(const std::string& s)
     if (b == std::string::npos) return "";
     size_t e = s.find_last_not_of(" \t\r\n");
     return s.substr(b, e - b + 1);
+}
+
+/* The guest arch follows the plug-in's own ELF header when neither the
+ * config file nor the environment names one: e_machine EM_ARM (40, ELF32)
+ * is a 32-bit armv7 payload, EM_AARCH64 (183, ELF64) a 64-bit aarch64
+ * one. Returns "" when the header cannot be read or names another
+ * machine. */
+static std::string detectPluginArch(const std::string& path)
+{
+    if (path.empty())
+        return "";
+    std::ifstream in(path, std::ios::binary);
+    char head[20] = {};
+    if (!in.read(head, sizeof head))
+        return "";
+    if (head[0] != '\x7f' || head[1] != 'E' || head[2] != 'L' || head[3] != 'F')
+        return "";
+    unsigned machine = (unsigned char)head[18] | ((unsigned)(unsigned char)head[19] << 8);
+    if (machine == 40 && head[4] == 1)
+        return "armv7";
+    if (machine == 183 && head[4] == 2)
+        return "aarch64";
+    return "";
 }
 
 static bool loadConfig(const std::string& path, Settings& out)
@@ -157,6 +189,7 @@ static bool loadConfig(const std::string& path, Settings& out)
         std::string key = trim(line.substr(0, eq));
         std::string val = trim(line.substr(eq + 1));
         if (key == "plugin") out.pluginPath = val;
+        else if (key == "arch") out.arch = val;
         else if (key == "bridge") out.bridgeBin = val;
         else if (key == "sysroot") out.sysroot = val;
         else if (key == "qemu") out.qemu = val;
@@ -565,6 +598,10 @@ static cab::BridgeInstance* makeBridge(std::string& guestPath, std::string& vmTe
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
     if (!g_settings.runtime.empty()) {
+        if (g_settings.arch == "armv7")
+            throw std::runtime_error("clap-arm64-bridge: armv7 plug-ins need the "
+                                     "qemu-user transport (Linux); the Windows/macOS "
+                                     "system VM hosts aarch64 plug-ins only");
         /* The wake ports are embedded in the launch command, so a bind
          * race with a concurrent plug-in launch (two instances picked
          * the same free port) is retried with a fresh pair. */
@@ -655,12 +692,13 @@ static void initDescriptor()
      * "clap-arm64-bridge, bridged by clap-arm64-bridge". */
     const std::string namePrefix = g_descriptorName == "clap-arm64-bridge"
         ? "" : g_descriptorName + ", ";
+    const std::string marker = g_settings.arch == "armv7" ? "[arm32] " : "[arm64] ";
     if (!g_settings.description.empty())
-        g_descriptorDescription = "[arm64] " + g_settings.description;
+        g_descriptorDescription = marker + g_settings.description;
     else if (!g_settings.type.empty())
-        g_descriptorDescription = "[arm64] " + namePrefix + "bridged, " + g_settings.type;
+        g_descriptorDescription = marker + namePrefix + "bridged, " + g_settings.type;
     else
-        g_descriptorDescription = "[arm64] " + namePrefix
+        g_descriptorDescription = marker + namePrefix
             + "bridged by clap-arm64-bridge " BRIDGE_VERSION;
     g_descriptor.clap_version = CLAP_VERSION;
     g_descriptor.id = g_descriptorId.c_str();
@@ -2018,6 +2056,7 @@ bool CLAP_ABI entryInit(const char* pluginPath)
     applyEnv("CAB_DESCRIPTION", s.description);
     applyEnv("CAB_RUNTIME", s.runtime);
     applyEnv("CAB_TRACE", s.trace);
+    applyEnv("CAB_ARCH", s.arch);
     /* A relative plugin path would make the write-confinement directory
      * (and the VM share) relative to the DAW's cwd — often $HOME.
      * Resolve it against the cwd once, here. */
@@ -2037,9 +2076,20 @@ bool CLAP_ABI entryInit(const char* pluginPath)
             s.pluginPath = std::string(cwd) + "/" + s.pluginPath;
 #endif
     }
-    if (s.qemu.empty()) s.qemu = "qemu-aarch64";
-    if (s.sysroot.empty()) s.sysroot = "/usr/aarch64-linux-gnu";
-    if (s.bridgeBin.empty()) s.bridgeBin = ownDir() + "/bridge_aarch64";
+    if (!s.arch.empty() && s.arch != "aarch64" && s.arch != "armv7") {
+        fprintf(stderr, "clap-arm64-bridge: unknown arch '%s' (config key or "
+                "CAB_ARCH); detecting from the plug-in's ELF header\n",
+                s.arch.c_str());
+        s.arch.clear();
+    }
+    if (s.arch.empty())
+        s.arch = detectPluginArch(s.pluginPath);
+    const bool armv7 = s.arch == "armv7";
+    if (s.qemu.empty()) s.qemu = armv7 ? "qemu-arm" : "qemu-aarch64";
+    if (s.sysroot.empty()) s.sysroot = armv7 ? "/usr/arm-linux-gnueabihf"
+                                             : "/usr/aarch64-linux-gnu";
+    if (s.bridgeBin.empty()) s.bridgeBin = ownDir() + (armv7 ? "/bridge_armv7"
+                                                             : "/bridge_aarch64");
     g_settings = s;
     traceInit(s);
     traceEvent("module-init", std::string("plugin=") + s.pluginPath +

@@ -1,25 +1,26 @@
 Name:           clap-arm64-bridge
-Version:        0.7.0
+Version:        0.8.0
 Release:        1%{?dist}
-Summary:        Run aarch64 VST2 and CLAP plug-ins on x86_64 Linux hosts (qemu-user bridge)
+Summary:        Run aarch64 and armv7 VST2/CLAP plug-ins on x86_64 Linux hosts (qemu-user bridge)
 License:        LGPLv3+
 BuildArch:      x86_64
 Requires:       python3
 Requires:       (qemu-user or qemu-linux-user or qemu-user-static)
 
-# The bundled aarch64 sysroot and bridge_aarch64 are a private qemu-user
+# The bundled sysroots and bridge binaries are a private qemu-user
 # runtime, not system libraries: keep rpm's automatic dependency generator
 # away from them (their sonames would be unsatisfiable or wrongly provided).
 # The x86_64 front-end .clap keeps its automatic dependencies.
-%global __provides_exclude_from ^/usr/lib/clap-arm64-bridge/(sysroot/.*|bridge_aarch64)$
-%global __requires_exclude_from ^/usr/lib/clap-arm64-bridge/(sysroot/.*|bridge_aarch64)$
+%global __provides_exclude_from ^/usr/lib/clap-arm64-bridge/(sysroot.*/.*|bridge_aarch64|bridge_armv7)$
+%global __requires_exclude_from ^/usr/lib/clap-arm64-bridge/(sysroot.*/.*|bridge_aarch64|bridge_armv7)$
 
 %description
-clap-arm64-bridge hosts one aarch64 VST2 plug-in (e.g. Open MPC plug-ins
-for Akai MPC OS standalones) inside CLAP-capable DAWs on x86_64 Linux.
-A native CLAP front-end talks over shared memory to the real plug-in
-running in a qemu-user process. cab-manager installs plug-ins from the
-Open MPC catalog into ~/.clap.
+clap-arm64-bridge hosts one aarch64 or armv7 (32-bit) VST2 plug-in
+(e.g. Open MPC plug-ins for Akai MPC OS standalones) inside CLAP-capable
+DAWs on x86_64 Linux. A native CLAP front-end talks over shared memory
+to the real plug-in running in a qemu-user process (qemu-aarch64 or
+qemu-arm). cab-manager installs plug-ins from the Open MPC catalog
+into ~/.clap.
 
 Built on EL8 (glibc 2.28 baseline) for wide compatibility.
 
@@ -46,6 +47,10 @@ cp -a /src/dist/stage-rpm/. %{buildroot}/
 /usr/share/doc/clap-arm64-bridge/
 
 %changelog
+* Fri Jan 01 2027 makusuko <30700548+makusuko@users.noreply.github.com> - 0.8.0-1
+- 0.8.0: bridge armv7 (32-bit armhf) VST2 plug-ins on Linux via qemu-arm;
+  cab-manager installs armv7 catalog assets when no aarch64 build exists,
+  runtime and packages carry bridge_armv7 + the armhf sysroot
 * Fri Jan 01 2027 makusuko <30700548+makusuko@users.noreply.github.com> - 0.7.0-1
 - 0.7.0: descriptor description carries a "[arm64] " marker prefix with
   the guest's own description (config file, via bridge_aarch64 --describe at

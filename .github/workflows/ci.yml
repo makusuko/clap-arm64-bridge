@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Build and test clap-arm64-bridge in the same Debian bookworm environment
-# as the project Containerfile: aarch64 cross toolchain + qemu-user.
+# as the project Containerfile: aarch64 + armv7 cross toolchains + qemu-user.
 name: ci
 on: [push, pull_request]
 
@@ -16,6 +16,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             g++ gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
             qemu-user python3 ca-certificates
       - name: Build
         run: ./build.sh local
@@ -23,6 +24,12 @@ jobs:
         run: ./build.sh test
       - name: Build cab-manager
         run: ./build.sh manager
+      - name: cab-manager tests
+        run: |
+          python3 tests/cab-manager-clap-test.py
+          python3 tests/cab-manager-mac-test.py
+          python3 tests/cab-manager-describe-test.py
+          python3 tests/cab-manager-armv7-test.py
       - name: Real Open MPC plug-in tests (network; cached in build/real-root)
         run: ./build.sh real
       - name: clap-validator (skips cleanly when not installed)
@@ -37,6 +44,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++ binutils gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 mingw-w64-x86-64-dev \
             qemu-user qemu-system-arm \
             wine64 wine \

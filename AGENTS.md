@@ -1,14 +1,34 @@
 # clap-arm64-bridge
 
-Run aarch64 Linux VST2 and CLAP plug-ins (e.g. Open MPC plug-ins for Akai
-MPC OS, or CLAP plug-ins like melodee-modules) on an x86_64 Linux, Windows
-or macOS host inside CLAP-capable DAWs: a native CLAP front-end, the real
-plug-in in a qemu-user process (Linux) or a qemu-system-aarch64 guest
-(Windows/macOS), shared memory between them. See README.md for the
-architecture.
+Run aarch64 and armv7 (32-bit) Linux VST2 and CLAP plug-ins (e.g. Open MPC
+plug-ins for Akai MPC OS, or CLAP plug-ins like melodee-modules) on an
+x86_64 Linux, Windows or macOS host inside CLAP-capable DAWs: a native CLAP
+front-end, the real plug-in in a qemu-user process (Linux: qemu-aarch64 or
+qemu-arm) or a qemu-system-aarch64 guest (Windows/macOS, aarch64 only),
+shared memory between them. See README.md for the architecture.
 
+- **armv7 support** (0.8.0, Linux only): the protocol struct lays out
+  identically on armv7 (verified by the build's layout diff); shared
+  futexes cross the qemu-arm boundary like for qemu-aarch64. cab-manager
+  prefers aarch64 assets, falls back to `assets.armv7` (VST2 zips; no
+  armv7 CLAP assets exist), keeps the installed arch across updates
+  when the new version still offers it (otherwise announces the
+  switch; the uid identity is unchanged), and
+  refuses armv7 installs on Windows/macOS (their VM guest is aarch64; a
+  qemu-system-arm armhf guest would be needed). The front-end picks the
+  arch from the config key `arch` (written by cab-manager) or the
+  plug-in's ELF header (e_machine EM_ARM=40/EM_AARCH64=183); defaults:
+  qemu-arm + bridge_armv7 + /usr/arm-linux-gnueabihf (runtime
+  sysroot-armhf/) for armv7. The description marker is `[arm32] ` for
+  armv7, `[arm64] ` for aarch64. Runtime/packages carry both bridges and
+  sysroots; the armv7 pair is optional in runtime sources (all-or-nothing:
+  half a pair fails the install).
 - Build: `./build.sh` (auto: podman/Debian bookworm when the local aarch64
-  sysroot is missing), `./build.sh podman`, `./build.sh local`.
+  sysroot is missing), `./build.sh podman`, `./build.sh local`. The
+  podman image (Containerfile) carries both cross toolchains
+  (gcc-aarch64-linux-gnu, gcc-arm-linux-gnueabihf) and exports both
+  sysroots (build/aarch64-sysroot, build/armv7-sysroot); the armv7 build
+  is skipped locally when arm-linux-gnueabihf-gcc is missing.
   Windows cross-build: `./build.sh windows` (MinGW; front-end DLL +
   win-test.exe + layout dump; static libgcc/libstdc++ so no MinGW runtime
   DLLs are needed). `./build.sh windows` also diffs the MinGW layout dump
@@ -81,7 +101,7 @@ architecture.
   install.bat; QEMU_WIN_DIR supplies qemu-system-aarch64.exe + DLLs,
   copied flat into runtime\).
 - The protocol struct (`include/bridge_protocol.h`) must lay out identically
-  on x86_64, aarch64 **and Windows (MinGW)**; `build.sh` verifies this by
+  on x86_64, aarch64, armv7 **and Windows (MinGW)**; `build.sh` verifies this by
   diffing `tests/layout_dump.c` output across architectures (the MinGW dump
   runs under Wine in `./build.sh windows`). Only fixed-width fields in that
   struct, ever. Protocol is at v2 (magic 'CAB2'): bump the magic whenever
@@ -123,8 +143,11 @@ architecture.
 - `tools/cab_manager.py` also installs CLAP payloads: catalog versions
   with `assets.clap` (zip holding an aarch64 .clap) + `clap_id` (release
   manifest `clap_id`/`clap` fields or catalog version key; validated: no
-  control chars); VST2 `assets.aarch64` wins when both exist. Registry
-  entries carry `format` + `clap_id`; `list` shows both.
+  control chars); VST2 `assets.aarch64` wins when both exist. armv7
+  payloads come from `assets.armv7` (VST2 only). Registry entries carry
+  `format` + `clap_id` + `arch`; `list` shows format and identity.
+  `elf_arch()` classifies payload ELFs (EM_AARCH64/ELF64 vs EM_ARM/ELF32);
+  `payload_format()` parses both ELF64 and ELF32 dynamic symbol tables.
 - FUTEX_WAIT blocks while the word *equals* the expected value: wait on the
   value just read, never on the value being waited for.
 - The shared futexes must stay shared (non-PRIVATE): both processes map the
@@ -263,10 +286,11 @@ architecture.
   help` and pass `-machine accel=hvf:tcg` when hvf is listed (the Homebrew
   macOS bottle is TCG-only): tests/ram-test.sh and tests/vm-test.sh do
   this detection; a future macOS front-end must do the same.
-- The exported `build/aarch64-sysroot` is a **runtime** prefix, trimmed by
-  `trim_sysroot` in build.sh to the ELF loader + versioned shared libraries
-  (~6 MB): no headers, binaries, static libs or sanitizers. Keep it that
-  small: guest images and packages copy it.
+- The exported `build/aarch64-sysroot` and `build/armv7-sysroot` are
+  **runtime** prefixes, trimmed by `trim_sysroot <dir>` in build.sh to the
+  ELF loader + versioned shared libraries (~6 MB each): no headers,
+  binaries, static libs or sanitizers. Keep them that small: guest images
+  and packages copy them.
 - Sequence words (`request`/`reply`) are published with `__ATOMIC_RELEASE`
   and observed with `__ATOMIC_ACQUIRE` on both sides; payload fields are
   ordered against them. A command timeout kills the bridge child: never

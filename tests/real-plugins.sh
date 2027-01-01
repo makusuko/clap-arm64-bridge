@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# End-to-end test with real aarch64 plug-ins. Installs them through
+# End-to-end test with real aarch64 and armv7 plug-ins. Installs them through
 # cab-manager itself (dogfooding the installer) into a scratch root under
 # build/, then runs the CLAP host smoke test, parameter enumeration and a
 # state save/load round trip against each installed front-end, plus
@@ -16,7 +16,9 @@
 # its release zip ships none).
 #
 # Usage: tests/real-plugins.sh [plugin-id ...]
-# Env:   CAB_REAL_PLUGINS  space-separated ids (default: "poli-shhhhh sinwarp")
+# Env:   CAB_REAL_PLUGINS  space-separated ids (default: "poli-shhhhh sinwarp"
+#          plus tinyfreaky, an armv7-only plug-in: proves the qemu-arm path
+#          with a real payload)
 # Arguments select Open MPC catalog plug-ins; fixture catalogs under
 # tests/fixtures/ always install and run (they are the point of the run).
 set -euo pipefail
@@ -24,7 +26,7 @@ cd "$(dirname "$0")/.."
 
 PLUGINS=("$@")
 if [ ${#PLUGINS[@]} -eq 0 ]; then
-    read -r -a PLUGINS <<< "${CAB_REAL_PLUGINS:-poli-shhhhh sinwarp}"
+    read -r -a PLUGINS <<< "${CAB_REAL_PLUGINS:-poli-shhhhh sinwarp tinyfreaky}"
 fi
 
 ROOT="$PWD/build/real-root"
@@ -32,10 +34,13 @@ MANAGER="$PWD/build/cab-manager"
 [ -x "$MANAGER" ] || ./build.sh manager
 [ -x build/x86_64/clap_host_test ] || { echo "build first: ./build.sh local (or podman)" >&2; exit 1; }
 
-# A local cross-toolchain build has no exported sysroot; point cab-manager
-# at the system one so 'runtime' has something to copy.
+# A local cross-toolchain build has no exported sysroots; point cab-manager
+# at the system ones so 'runtime' has something to copy.
 if [ ! -e build/aarch64-sysroot ] && [ -e /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 ]; then
     ln -s /usr/aarch64-linux-gnu build/aarch64-sysroot
+fi
+if [ ! -e build/armv7-sysroot ] && [ -e /usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3 ]; then
+    ln -s /usr/arm-linux-gnueabihf build/armv7-sysroot
 fi
 
 echo "== runtime into scratch root =="
@@ -82,7 +87,7 @@ done
 run_clean() {
     env -u CAB_PLUGIN -u CAB_QEMU -u CAB_SYSROOT -u CAB_BRIDGE \
         -u CAB_UID -u CAB_ID -u CAB_NAME -u CAB_RUNTIME -u CAB_CLAP_ID \
-        -u CAB_TYPE -u CAB_DESCRIPTION "$@"
+        -u CAB_TYPE -u CAB_DESCRIPTION -u CAB_ARCH "$@"
 }
 
 echo "== host smoke test + params + state round trip =="

@@ -1,13 +1,14 @@
 Package: clap-arm64-bridge
-Version: 0.7.0
+Version: 0.8.0
 Section: sound
 Priority: optional
 Architecture: amd64
 Maintainer: makusuko <30700548+makusuko@users.noreply.github.com>
 Depends: python3, qemu-user, libstdc++6, libc6 (>= 2.36)
-Description: run aarch64 VST2 and CLAP plug-ins on x86_64 Linux hosts
+Description: run aarch64 and armv7 VST2/CLAP plug-ins on x86_64 Linux hosts
  A native CLAP front-end bridges over shared memory to the real plug-in
- running in a qemu-user process, so CLAP-capable DAWs can host aarch64
- VST2 plug-ins (e.g. Open MPC plug-ins for Akai MPC OS). Includes
- cab-manager to install plug-ins from the Open MPC catalog into ~/.clap.
+ running in a qemu-user process (qemu-aarch64 or qemu-arm), so CLAP-capable
+ DAWs can host aarch64 and armv7 (32-bit) VST2 plug-ins (e.g. Open MPC
+ plug-ins for Akai MPC OS). Includes cab-manager to install plug-ins from
+ the Open MPC catalog into ~/.clap.
  Built on Debian bookworm (glibc 2.36 baseline).

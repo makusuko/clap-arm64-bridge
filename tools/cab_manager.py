@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 r"""cab-manager -- one command for the Open MPC catalog on the host.
 
-Browse the Open MPC catalog and install its aarch64 plug-ins into ~/.clap
-as clap-arm64-bridge front-ends, yabridgectl-style:
+Browse the Open MPC catalog and install its aarch64 and armv7 plug-ins
+into ~/.clap as clap-arm64-bridge front-ends, yabridgectl-style:
 
     cab-manager search 606        # browse the catalog
-    cab-manager info tr-6w6       # versions and aarch64 availability
+    cab-manager info tr-6w6       # versions and arch availability
     cab-manager runtime           # one-time: install bridge + sysroot + front-end
     cab-manager install tr-6w6    # download + install into ~/.clap
     cab-manager update            # bring everything to the latest version
@@ -14,8 +14,11 @@ as clap-arm64-bridge front-ends, yabridgectl-style:
     cab-manager remove tr-6w6
 
 The installed host plug-in's CLAP id carries the plug-in's real VST2 uid
-(from the aarch64 build's manifest), so the host plug-in keeps the MPC
-plug-in's identity and projects transfer.
+(from the guest build's manifest), so the host plug-in keeps the MPC
+plug-in's identity and projects transfer. aarch64 builds are preferred
+when a version ships both archs; armv7 (32-bit) builds install when no
+aarch64 build exists. armv7 runs on Linux only (qemu-arm); the
+Windows/macOS system VM hosts aarch64 plug-ins.
 
 Paths (overridable with --root for testing):
     Linux:   ~/.clap/                                 the DAW's CLAP folder
@@ -47,6 +50,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 CATALOG_URL = "https://open-mpc.github.io/catalog.json"
 CACHE_TTL = 6 * 3600
 EM_AARCH64 = 183
+EM_ARM = 40
 
 
 def fail(msg):
@@ -342,9 +346,10 @@ def validate_catalog(catalog):
                 if d:
                     check_component(d, "dependency id")
                 if isinstance(dep, dict):
-                    pick = dep.get("pick", {}).get("aarch64")
-                    if pick:
-                        check_component(pick, "dependency version")
+                    for arch_key in ("aarch64", "armv7"):
+                        pick = dep.get("pick", {}).get(arch_key)
+                        if pick:
+                            check_component(pick, "dependency version")
             for c in v.get("conflicts", []):
                 c = c if isinstance(c, str) else c.get("id", "")
                 if c:
@@ -397,6 +402,12 @@ def aarch64_asset(version):
     return version.get("assets", {}).get("aarch64")
 
 
+def armv7_asset(version):
+    """The armv7 (32-bit armhf) VST2 payload asset. No armv7 CLAP assets
+    exist; CLAP payloads are aarch64."""
+    return version.get("assets", {}).get("armv7")
+
+
 def clap_asset(version):
     """The aarch64 CLAP payload asset (a .clap inside a zip), alternative
     to the VST2 .so asset. When a version ships both, the VST2 one is
@@ -404,14 +415,18 @@ def clap_asset(version):
     return version.get("assets", {}).get("clap")
 
 
-def pick_version(plugin, want=None, beta=False):
+def pick_version(plugin, want=None, beta=False, allow_armv7=True):
+    """Newest matching version with an installable payload. allow_armv7
+    is False on Windows/macOS (their VM guest is aarch64-only), so an
+    armv7-only newest version does not hide an older aarch64 one."""
     versions = [v for v in plugin.get("versions", []) if not v.get("yanked")]
     if want:
         versions = [v for v in versions if v.get("version") == want]
     else:
         channel = "beta" if beta else "stable"
         versions = [v for v in versions if v.get("channel", "stable") == channel]
-    versions = [v for v in versions if aarch64_asset(v) or clap_asset(v)]
+    versions = [v for v in versions if aarch64_asset(v) or clap_asset(v)
+                or (allow_armv7 and armv7_asset(v))]
     if not versions:
         return None
     return max(versions, key=lambda v: version_key(v.get("version", "0")))
@@ -468,14 +483,28 @@ def extract_zip(zip_path, dest):
         z.extractall(dest)
 
 
-def is_aarch64_elf(path):
+def elf_arch(path):
+    """The guest arch of an ELF file: 'aarch64' (EM_AARCH64, 64-bit) or
+    'armv7' (EM_ARM, 32-bit), None for non-ELF/other machines. The class
+    byte must match the machine (armv7 payloads are ELF32, aarch64
+    ELF64), so a mislabeled asset is caught here."""
     try:
         with open(path, "rb") as f:
             head = f.read(20)
     except OSError:
-        return False
-    return (len(head) >= 20 and head[:4] == b"\x7fELF"
-            and int.from_bytes(head[18:20], "little") == EM_AARCH64)
+        return None
+    if len(head) < 20 or head[:4] != b"\x7fELF":
+        return None
+    machine = int.from_bytes(head[18:20], "little")
+    if machine == EM_AARCH64 and head[4] == 2:
+        return "aarch64"
+    if machine == EM_ARM and head[4] == 1:
+        return "armv7"
+    return None
+
+
+def is_aarch64_elf(path):
+    return elf_arch(path) == "aarch64"
 
 
 def read_manifest(extract_dir):
@@ -487,10 +516,12 @@ def read_manifest(extract_dir):
     return {}
 
 
-def find_so(extract_dir, manifest):
-    """Locate the aarch64 .so inside the extracted release zip. The manifest's
-    folder/so fields say where it lives; fall back to scanning for an aarch64
-    ELF so older package layouts still work."""
+def find_so(extract_dir, manifest, arch="aarch64"):
+    """Locate the .so for `arch` inside the extracted release zip. The
+    manifest's folder/so fields say where it lives; fall back to scanning
+    for an ELF of the right arch so older package layouts still work (a
+    dual-arch version's manifest names the armv7 .so, which the aarch64
+    zip does not contain)."""
     folder, so = manifest.get("folder", ""), manifest.get("so", "")
     roots = [d for d in sorted(extract_dir.iterdir()) if d.is_dir()] or [extract_dir]
     for root in roots:
@@ -500,16 +531,16 @@ def find_so(extract_dir, manifest):
             if fdir.is_dir():
                 cands.extend(sorted(fdir.glob(f"*/{so}")))
             for cand in cands:
-                if cand.exists() and is_aarch64_elf(cand):
+                if cand.exists() and elf_arch(cand) == arch:
                     return cand
         if so:
             for cand in sorted(root.rglob(so)):
-                if is_aarch64_elf(cand):
+                if elf_arch(cand) == arch:
                     return cand
     for cand in sorted(extract_dir.rglob("*.so")):
-        if is_aarch64_elf(cand):
+        if elf_arch(cand) == arch:
             return cand
-    fail("no aarch64 .so found in the package")
+    fail(f"no {arch} .so found in the package")
 
 
 def find_clap(extract_dir, manifest):
@@ -528,39 +559,58 @@ def payload_format(path):
     """Detect a payload's format from its ELF dynamic symbol table:
     'clap' when clap_entry is exported, 'vst2' when VSTPluginMain is,
     None when neither is found or the file cannot be parsed. Pure
-    stdlib ELF64-LSB parsing (aarch64 payloads are always 64-bit LE);
-    works on every host without running the binary, so a catalog that
-    labels a payload with the wrong asset key is caught at install
-    time instead of producing a front-end with the wrong identity."""
+    stdlib ELF parsing (ELF64 for aarch64, ELF32 for armv7 payloads,
+    both little-endian); works on every host without running the
+    binary, so a catalog that labels a payload with the wrong asset key
+    is caught at install time instead of producing a front-end with the
+    wrong identity."""
     try:
         data = path.read_bytes()
-        if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        if len(data) < 52 or data[:4] != b"\x7fELF" or data[5] != 1:
+            return None
+        is64 = data[4] == 2
+        if not is64 and data[4] != 1:
+            return None
+        if len(data) < (64 if is64 else 52):
             return None
         u16 = lambda o: int.from_bytes(data[o:o + 2], "little")
         u32 = lambda o: int.from_bytes(data[o:o + 4], "little")
         u64 = lambda o: int.from_bytes(data[o:o + 8], "little")
-        shoff, shentsize, shnum = u64(0x28), u16(0x3A), u16(0x3C)
+        if is64:
+            shoff, shentsize, shnum = u64(0x28), u16(0x3A), u16(0x3C)
+            sh_type_off, sh_off_off, sh_size_off = 4, 24, 32
+            sh_link_off, sh_entsize_off = 40, 56
+            shdr_len, sym_size = 64, 24
+        else:
+            shoff, shentsize, shnum = u32(0x20), u16(0x2E), u16(0x30)
+            sh_type_off, sh_off_off, sh_size_off = 4, 16, 20
+            sh_link_off, sh_entsize_off = 24, 36
+            shdr_len, sym_size = 40, 16
         if not shoff or not shentsize or shoff + shentsize * shnum > len(data):
             return None
         names = set()
         for i in range(shnum):
             sh = shoff + i * shentsize
-            if sh + 64 > len(data):
+            if sh + shdr_len > len(data):
                 return None
-            sh_type, sh_offset, sh_size = u32(sh + 4), u64(sh + 24), u64(sh + 32)
-            sh_link, sh_entsize = u32(sh + 40), u64(sh + 56)
+            sh_type = u32(sh + sh_type_off)
+            sh_offset = (u64 if is64 else u32)(sh + sh_off_off)
+            sh_size_field = (u64 if is64 else u32)(sh + sh_size_off)
+            sh_link = u32(sh + sh_link_off)
+            sh_entsize = (u64 if is64 else u32)(sh + sh_entsize_off)
             if sh_type != 11 or not sh_entsize:  # SHT_DYNSYM
                 continue
             str_sh = shoff + sh_link * shentsize
-            if str_sh + 64 > len(data):
+            if str_sh + shdr_len > len(data):
                 return None
-            str_off, str_size = u64(str_sh + 24), u64(str_sh + 32)
-            if sh_offset + sh_size > len(data) or str_off + str_size > len(data):
+            str_off = (u64 if is64 else u32)(str_sh + sh_off_off)
+            str_size = (u64 if is64 else u32)(str_sh + sh_size_off)
+            if sh_offset + sh_size_field > len(data) or str_off + str_size > len(data):
                 return None
-            for off in range(sh_offset, sh_offset + sh_size, sh_entsize):
-                if off + 24 > len(data):
+            for off in range(sh_offset, sh_offset + sh_size_field, sh_entsize):
+                if off + sym_size > len(data):
                     break
-                name_off = u32(off)
+                name_off = u32(off)  # st_name leads both Elf32_Sym/Elf64_Sym
                 if name_off >= str_size:
                     continue
                 end = data.index(b"\0", str_off + name_off, str_off + str_size)
@@ -603,29 +653,32 @@ def _valid_description(val):
 
 
 def describe_payload(paths, payload):
-    """The payload's own descriptions, via bridge_aarch64 --describe under
-    qemu-user: a list of (id, raw description) pairs, one per descriptor
-    the guest prints (VST2 prints one record with an empty id); invalid
-    values are kept raw so the caller can tell 'empty' from "another
-    plug-in's". Linux only ([] on Windows/macOS, when qemu-user or the
-    runtime is missing, the run fails, or CAB_DESCRIBE opts out; the skip
-    reason is reported with info()). NOTE the trust change: install
-    executes the payload briefly (dlopen constructors, entry point) as
-    the user, like loading it in a DAW; opt out with CAB_DESCRIBE=0.
-    The run is hardened: stdin closed, minimal environment, cwd the
-    payload's folder, own session (killed as a group on timeout),
-    utf-8 decoding with replacement. Python 3.6 compatible (no
-    capture_output/text kwargs)."""
+    """The payload's own descriptions, via the matching bridge --describe
+    under qemu-user (bridge_aarch64/qemu-aarch64 for aarch64 payloads,
+    bridge_armv7/qemu-arm for armv7): a list of (id, raw description)
+    pairs, one per descriptor the guest prints (VST2 prints one record
+    with an empty id); invalid values are kept raw so the caller can
+    tell 'empty' from "another plug-in's". Linux only ([] on
+    Windows/macOS, when qemu-user or the runtime is missing, the run
+    fails, or CAB_DESCRIBE opts out; the skip reason is reported with
+    info()). NOTE the trust change: install executes the payload
+    briefly (dlopen constructors, entry point) as the user, like
+    loading it in a DAW; opt out with CAB_DESCRIBE=0. The run is
+    hardened: stdin closed, minimal environment, cwd the payload's
+    folder, own session (killed as a group on timeout), utf-8 decoding
+    with replacement. Python 3.6 compatible (no capture_output/text
+    kwargs)."""
     if paths.is_windows or paths.is_mac:
         return []
     if _describe_opt_out():
         info("describe: skipped (CAB_DESCRIBE opt-out or root)")
         return []
-    qemu = shutil.which("qemu-aarch64")
-    bridge = paths.runtime_dir / "bridge_aarch64"
-    sysroot = paths.runtime_dir / "sysroot"
+    arch = elf_arch(payload) or "aarch64"
+    qemu = shutil.which("qemu-arm" if arch == "armv7" else "qemu-aarch64")
+    bridge = paths.runtime_dir / ("bridge_armv7" if arch == "armv7" else "bridge_aarch64")
+    sysroot = paths.runtime_dir / ("sysroot-armhf" if arch == "armv7" else "sysroot")
     if not qemu or not bridge.exists() or not sysroot.exists():
-        info("describe: skipped (qemu-aarch64 or runtime missing)")
+        info(f"describe: skipped (qemu-user for {arch} or runtime missing)")
         return []
     env = {"PATH": os.environ.get("PATH", "")}
     try:
@@ -698,7 +751,8 @@ def default_runtime_src(platform=None):
     if (prefix / "bridge_aarch64").exists():
         return prefix
     # Zipapp sitting in a project build dir: <build>/cab-manager with
-    # aarch64/, aarch64-sysroot/ and x86_64/ next to it.
+    # aarch64/, armv7/, aarch64-sysroot/, armv7-sysroot/ and x86_64/
+    # next to it.
     argv0_dir = Path(sys.argv[0]).resolve().parent
     if (argv0_dir / "aarch64" / "bridge_aarch64").exists():
         return argv0_dir
@@ -713,10 +767,13 @@ def default_runtime_src(platform=None):
 def install_runtime(paths, src):
     """Copy the runtime components from src into the runtime dir, then
     refresh installed front-ends (protocol changes invalidate them).
-    Every component is validated and staged before anything is swapped:
-    a source missing a component leaves the previous complete runtime
-    untouched, and a failure mid-swap rolls back to it."""
+    Every required component is validated and staged before anything is
+    swapped: a source missing a component leaves the previous complete
+    runtime untouched, and a failure mid-swap rolls back to it. The
+    armv7 bridge + sysroot pair is optional (all-or-nothing: half a pair
+    fails); older sources without it install an aarch64-only runtime."""
     paths.runtime_dir.mkdir(parents=True, exist_ok=True)
+    removals = []  # (dest, name) runtime components the source drops
     if paths.is_windows:
         # Windows runtime: qemu-system + kernel + initramfs + the CLAP
         # front-end, flat in the source dir. Everything in the source dir
@@ -746,9 +803,10 @@ def install_runtime(paths, src):
         if not bundle_exe.is_file():
             fail(f"{bundle_exe} not found in {src}")
         items = [(s, paths.runtime_dir / s.name) for s in sorted(src.iterdir())]
-    # Two posix source layouts: a project build dir (aarch64/,
-    # aarch64-sysroot/, x86_64/) and a packaged install (flat: bridge_aarch64,
-    # sysroot/, clap-arm64-bridge.clap).
+    # Two posix source layouts: a project build dir (aarch64/, armv7/,
+    # aarch64-sysroot/, armv7-sysroot/, x86_64/) and a packaged install
+    # (flat: bridge_aarch64, bridge_armv7, sysroot/, sysroot-armhf/,
+    # clap-arm64-bridge.clap).
     elif (src / "aarch64" / "bridge_aarch64").exists():
         items = [
             (src / "aarch64" / "bridge_aarch64", paths.runtime_dir / "bridge_aarch64"),
@@ -761,6 +819,29 @@ def install_runtime(paths, src):
             (src / "sysroot", paths.runtime_dir / "sysroot"),
             (src / "clap-arm64-bridge.clap", paths.runtime_dir / "clap-arm64-bridge.clap"),
         ]
+    if not paths.is_windows and not paths.is_mac:
+        # Optional armv7 pair: current packages carry it, older runtimes
+        # do not. All-or-nothing: half a pair is a broken source.
+        if (src / "armv7" / "bridge_armv7").exists():
+            arm_bridge, arm_sysroot = src / "armv7" / "bridge_armv7", src / "armv7-sysroot"
+        else:
+            arm_bridge, arm_sysroot = src / "bridge_armv7", src / "sysroot-armhf"
+        if arm_bridge.exists() != arm_sysroot.exists():
+            fail(f"{src}: incomplete armv7 runtime (bridge_armv7 and the "
+                 "armhf sysroot must come together)")
+        if arm_bridge.exists():
+            items += [(arm_bridge, paths.runtime_dir / "bridge_armv7"),
+                      (arm_sysroot, paths.runtime_dir / "sysroot-armhf")]
+        else:
+            # The source has no armv7 pair: drop any installed one in the
+            # same commit, so the runtime never mixes revisions (a stale
+            # bridge_armv7 with a refreshed front-end would be a silent
+            # protocol mismatch). Installed armv7 plug-ins then fail
+            # loudly at load instead.
+            for name in ("bridge_armv7", "sysroot-armhf"):
+                d = paths.runtime_dir / name
+                if lexists(d):
+                    removals.append((d, name))
     # Validate all sources before touching the installed runtime: a
     # partial source must not leave a mixed, protocol-incompatible set.
     for s, d in items:
@@ -781,7 +862,7 @@ def install_runtime(paths, src):
                 # skip bin/ (the runtime only needs lib/). Other directories
                 # (the macOS .clap bundle) are copied whole.
                 ignore = (shutil.ignore_patterns("bin")
-                          if d.name == "sysroot" else None)
+                          if d.name in ("sysroot", "sysroot-armhf") else None)
                 shutil.copytree(s, t, symlinks=True, ignore=ignore)
             else:
                 shutil.copy2(s, t)
@@ -812,6 +893,13 @@ def install_runtime(paths, src):
             for staged, dest, bk in ops[len(items):]:
                 committed.append(swap_staged(staged, dest, bk))
                 info(f"refreshed {dest}")
+            for dest, name in removals:
+                bk = backup / name
+                if lexists(bk):
+                    remove_path(bk)
+                rename_with_retry(dest, bk)
+                committed.append((dest, bk))
+                info(f"removed {dest} (the source has no armv7 runtime)")
         except BaseException:
             rollback(committed)
             raise
@@ -836,10 +924,13 @@ def cmd_runtime(paths, args):
         install_runtime(paths, src)
 
 
-def ensure_runtime(paths):
+def ensure_runtime(paths, arch="aarch64"):
     """Provision the per-user runtime automatically on first use, from the
     packaged location (/usr/lib/clap-arm64-bridge), a prefix/tarball
-    install, or a project build dir."""
+    install, or a project build dir. `arch` is the guest arch the
+    caller needs ("aarch64" or "armv7"); the armv7 components are
+    optional in the source, so a missing pair fails with a clear
+    message instead of a broken front-end later."""
     if paths.is_windows:
         have = all((paths.runtime_dir / n).exists() for n in
                    ("qemu-system-aarch64.exe", "vmlinuz",
@@ -850,9 +941,14 @@ def ensure_runtime(paths):
             paths.runtime_dir / "initramfs.cpio.gz",
             paths.runtime_dir / "clap-arm64-bridge.clap" / "Contents" / "MacOS" / "clap-arm64-bridge"))
     else:
-        have = all(p.exists() for p in (paths.runtime_dir / "bridge_aarch64",
-                                        paths.runtime_dir / "sysroot" / "lib" / "ld-linux-aarch64.so.1",
-                                        paths.runtime_dir / "clap-arm64-bridge.clap"))
+        need = [paths.runtime_dir / "clap-arm64-bridge.clap"]
+        if arch == "armv7":
+            need += [paths.runtime_dir / "bridge_armv7",
+                     paths.runtime_dir / "sysroot-armhf" / "lib" / "ld-linux-armhf.so.3"]
+        else:
+            need += [paths.runtime_dir / "bridge_aarch64",
+                     paths.runtime_dir / "sysroot" / "lib" / "ld-linux-aarch64.so.1"]
+        have = all(p.exists() for p in need)
     if have:
         return
     src = default_runtime_src(paths.platform)
@@ -862,6 +958,11 @@ def ensure_runtime(paths):
              "cab-manager runtime --from <dir>")
     info(f"first use: installing the bridge runtime from {src} into {paths.runtime_dir}")
     install_runtime(paths, src)
+    if not paths.is_windows and not paths.is_mac and arch == "armv7" \
+            and not (paths.runtime_dir / "bridge_armv7").exists():
+        fail(f"the runtime at {paths.runtime_dir} has no armv7 bridge; "
+             "install a clap-arm64-bridge package with armv7 support "
+             "(0.8.0+) and run: cab-manager runtime")
 
 
 # ---------------------------------------------------------------- install
@@ -888,16 +989,17 @@ def select_version(selected, pid, ver_str, requested_by):
 
 
 def stage_frontend(paths, reg, plugin, version, so_dest, uid, clap_id="",
-                   description="", kind=""):
+                   description="", kind="", arch="aarch64"):
     """Stage the CLAP front-end copy and its config file as .new files
     next to their destinations, without touching the installed files; the
     caller commits them together with the payload folder. The CLAP id
     carries the plug-in's real VST2 uid (VST2 payloads) or its own CLAP
     id verbatim (CLAP payloads), so the host plug-in keeps the MPC
     plug-in's identity. description is the guest's own description
-    (bridge_aarch64 --describe at install time) and kind the catalog
-    kind; both feed the front-end's description marker. Returns
-    (clap_dest, conf, ops)."""
+    (bridge --describe at install time) and kind the catalog kind; both
+    feed the front-end's description marker. arch is the guest arch
+    ("aarch64" or "armv7"); it selects the bridge/sysroot/qemu config
+    keys on Linux. Returns (clap_dest, conf, ops)."""
     ensure_runtime(paths)
     paths.clap_dir.mkdir(parents=True, exist_ok=True)
     entry = reg["plugins"].get(plugin["id"], {})
@@ -935,11 +1037,20 @@ def stage_frontend(paths, reg, plugin, version, so_dest, uid, clap_id="",
                 f"runtime = {paths.runtime_dir}",
             ]
         else:
-            lines += [
-                f"bridge = {paths.runtime_dir / 'bridge_aarch64'}",
-                f"sysroot = {paths.runtime_dir / 'sysroot'}",
-                "qemu = qemu-aarch64",
-            ]
+            if arch == "armv7":
+                lines += [
+                    f"bridge = {paths.runtime_dir / 'bridge_armv7'}",
+                    f"sysroot = {paths.runtime_dir / 'sysroot-armhf'}",
+                    "qemu = qemu-arm",
+                    "arch = armv7",
+                ]
+            else:
+                lines += [
+                    f"bridge = {paths.runtime_dir / 'bridge_aarch64'}",
+                    f"sysroot = {paths.runtime_dir / 'sysroot'}",
+                    "qemu = qemu-aarch64",
+                    "arch = aarch64",
+                ]
         if uid:
             lines.append(f"uid = {uid}")
         if clap_id:
@@ -973,9 +1084,11 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
              "plug-ins and cannot run on the host")
     # want_version is this call's only version selector: a parent's
     # --version must not propagate to dependencies.
-    version = pick_version(plugin, want_version, args.beta)
+    allow_armv7 = not (paths.is_windows or paths.is_mac)
+    version = pick_version(plugin, want_version, args.beta, allow_armv7)
     if not version:
-        fail(f"{pid}: no aarch64 build"
+        what = "aarch64 or armv7" if allow_armv7 else "aarch64"
+        fail(f"{pid}: no {what} build"
              + (f" for version {want_version}" if want_version else ""))
     ver_str = version.get("version", "?")
     # One version per plug-in id per run: a repeat request must name the
@@ -990,7 +1103,8 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
         d = dep if isinstance(dep, str) else dep.get("id", "")
         if not d:
             continue
-        pick = dep.get("pick", {}).get("aarch64") if isinstance(dep, dict) else None
+        pick = (dep.get("pick", {}).get("aarch64") or dep.get("pick", {}).get("armv7")) \
+            if isinstance(dep, dict) else None
         installed = reg["plugins"].get(d)
         if installed and (not pick or installed.get("version") == pick):
             # Kept as installed; still record the version this run relies
@@ -1010,29 +1124,57 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
         info(f"{pid} {ver_str} already installed")
         return
 
-    asset = aarch64_asset(version)
+    asset64 = aarch64_asset(version)
     clap = clap_asset(version)
+    asset7 = armv7_asset(version)
+    arch = "aarch64"
     if existing:
         # An update must not silently change the payload format: the
         # front-end id derives from it (uid vs clap_id), so a flip
         # would make the DAW see a different plug-in and break existing
         # projects. Stay on the installed format; refuse when the new
-        # version offers only the other one.
+        # version offers only the other one. The guest arch stays too
+        # when the new version still offers it (it selects the bridge
+        # binary, not the identity).
         want = existing.get("format") or ("clap" if existing.get("clap_id") else "vst2")
+        want_arch = existing.get("arch") or "aarch64"
         if want == "clap":
             if not clap:
                 fail(f"{pid}: the update has no CLAP payload; switching formats "
                      "would change the plug-in's CLAP id and break existing projects")
-            asset = None
-        else:
-            if not asset:
-                fail(f"{pid}: the update has no VST2 payload; switching formats "
-                     "would change the plug-in's CLAP id and break existing projects")
+            asset64 = None
+            asset7 = None
+        elif want_arch == "armv7" and asset7:
+            asset64 = None
             clap = None
+            arch = "armv7"
+        elif asset64:
+            if want_arch == "armv7":
+                info(f"{pid}: the update has no armv7 build; using aarch64")
+            clap = None
+            asset7 = None
+        elif asset7:
+            info(f"{pid}: the update has no aarch64 build; using armv7")
+            clap = None
+            arch = "armv7"
+        else:
+            fail(f"{pid}: the update has no VST2 payload; switching formats "
+                 "would change the plug-in's CLAP id and break existing projects")
     else:
-        clap = None if asset else clap  # fresh installs prefer VST2
-    payload_kind = "clap" if clap else "aarch64"
-    asset = clap or asset
+        # Fresh installs prefer VST2 aarch64, then CLAP aarch64, then
+        # VST2 armv7 (pick_version guarantees at least one exists).
+        if asset64:
+            clap = None
+            asset7 = None
+        elif clap:
+            asset7 = None
+        elif asset7:
+            arch = "armv7"
+    if arch == "armv7" and (paths.is_windows or paths.is_mac):
+        fail(f"{pid}: armv7 plug-ins run on Linux only (qemu-arm); the "
+             "Windows/macOS system VM hosts aarch64 plug-ins")
+    payload_kind = "clap" if clap else arch
+    asset = clap or (asset7 if arch == "armv7" else asset64)
     info(f"installing {plugin.get('name', pid)} {ver_str} "
          f"({payload_kind}, {asset.get('size', 0) // 1024} KiB)")
     zip_path = paths.cache_dir / "zips" / f"{pid}-{ver_str}-{payload_kind}.zip"
@@ -1056,7 +1198,7 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
                 fail(f"{pid}: no valid clap_id in the release manifest; "
                      "host/MPC plug-in identity would not match")
         else:
-            payload = find_so(Path(td), manifest)
+            payload = find_so(Path(td), manifest, arch)
             # The config file's uid must be the plug-in's real VST2 uniqueId (hex):
             # the release manifest first, the catalog manifest as fallback.
             uid = str(manifest.get("uid") or version.get("manifest", {}).get("uid") or "")
@@ -1088,7 +1230,9 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
             shutil.copytree(payload.parent, staging / payload.parent.name)
             # The guest's own description for the config file (the front-end
             # descriptor is static, so it cannot query the guest live).
-            # cmd_install/cmd_update already ensured the runtime.
+            # Ensure the runtime carries this arch's bridge before the
+            # describe run (cmd_install/cmd_update ensured aarch64 already).
+            ensure_runtime(paths, arch)
             records = describe_payload(paths, payload)
             description = ""
             if records:
@@ -1112,7 +1256,8 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
                 description = ""
             clap_dest, conf, fe_ops = stage_frontend(paths, reg, plugin, version,
                                                      payload_dest, uid, clap_id,
-                                                     description, plugin.get("kind", ""))
+                                                     description, plugin.get("kind", ""),
+                                                     arch=arch)
             ops.extend(fe_ops)
             for staged, dest, bk in ops:
                 committed.append(swap_staged(staged, dest, bk))
@@ -1122,6 +1267,7 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
                 "uid": uid,
                 "clap_id": clap_id,
                 "format": "clap" if clap else "vst2",
+                "arch": arch,
                 "source": getattr(args, "catalog", CATALOG_URL),
                 "clap": str(clap_dest),
                 "conf": str(conf),
@@ -1168,9 +1314,11 @@ def cmd_update(paths, catalog, args):
                 info(f"{pid}: not installed")
                 continue
             plugin = find_plugin(catalog, pid)
-            version = pick_version(plugin, None, args.beta)
+            allow_armv7 = not (paths.is_windows or paths.is_mac)
+            version = pick_version(plugin, None, args.beta, allow_armv7)
             if not version:
-                info(f"{pid}: no aarch64 build available")
+                what = "aarch64 or armv7" if allow_armv7 else "aarch64"
+                info(f"{pid}: no {what} build available")
                 continue
             cur = reg["plugins"][pid].get("version")
             new = version.get("version")
@@ -1217,17 +1365,26 @@ def plugin_has_arch(plugin, arch):
 
 
 def arch_label(plugin, latest):
-    """AARCH64 column value: yes / beta / no (<other archs present>)."""
+    """ARCH column value: the guest archs of the newest stable supported
+    version ('aarch64', 'armv7', 'both'), 'beta' when only a beta-channel
+    build exists, 'no (<other asset keys>)' when none. Non-payload asset
+    keys (sdk) are not archs."""
     if latest:
-        return "yes"
+        archs = set()
+        if aarch64_asset(latest) or clap_asset(latest):
+            archs.add("aarch64")
+        if armv7_asset(latest):
+            archs.add("armv7")
+        if len(archs) == 2:
+            return "both"
+        return next(iter(archs))
     if pick_version(plugin, beta=True):
         return "beta"
     archs = set()
     for v in plugin.get("versions", []):
         if not v.get("yanked"):
             archs.update((v.get("assets") or {}).keys())
-    archs.discard("aarch64")
-    archs.discard("clap")
+    archs -= {"aarch64", "clap", "armv7", "sdk"}
     return "no" + (f" ({','.join(sorted(archs))})" if archs else "")
 
 
@@ -1252,10 +1409,10 @@ def cmd_search(paths, catalog, args):
     if not rows:
         info("no matches")
         return
-    print(f"{'ID':<28} {'NAME':<32} {'KIND':<10} {'VERSION':<10} {'AARCH64':<12} LICENSE")
+    print(f"{'ID':<28} {'NAME':<32} {'KIND':<10} {'VERSION':<10} {'ARCH':<12} LICENSE")
     shown = rows if args.limit <= 0 else rows[:args.limit]
     for p, latest in shown:
-        # Version shown: newest stable aarch64, else newest beta aarch64.
+        # Version shown: newest stable supported build, else newest beta.
         shown_ver = latest or pick_version(p, beta=True)
         ver = shown_ver.get("version", "-") if shown_ver else "-"
         print(f"{p['id']:<28} {p.get('name', '')[:32]:<32} {p.get('kind', ''):<10} "
@@ -1273,17 +1430,22 @@ def cmd_info(paths, catalog, args):
     print(f"  summary:     {p.get('summary')}")
     print(f"  downloads:   {p.get('downloads')}")
     print("  versions:")
-    print(f"    {'VERSION':<10} {'AARCH64':<8} {'MAX_GLIBC':<10} FLAGS")
+    print(f"    {'VERSION':<10} {'PAYLOAD':<16} {'MAX_GLIBC':<10} FLAGS")
     for v in sorted(p.get("versions", []), key=lambda v: version_key(v.get("version", "0")), reverse=True):
-        a = aarch64_asset(v)
-        c = clap_asset(v)
-        payload = "both" if a and c else "vst2" if a else "clap" if c else "-"
+        parts = []
+        if aarch64_asset(v):
+            parts.append("vst2")
+        if clap_asset(v):
+            parts.append("clap")
+        if armv7_asset(v):
+            parts.append("vst2-armv7")
+        payload = "+".join(parts) or "-"
         flags = []
         if v.get("yanked"):
             flags.append("YANKED")
         if v.get("channel") == "beta":
             flags.append("beta")
-        print(f"    {v.get('version'):<10} {payload:<8} "
+        print(f"    {v.get('version'):<10} {payload:<16} "
               f"{v.get('max_glibc', '?'):<10} {' '.join(flags)}")
 
 
@@ -1319,7 +1481,8 @@ def cmd_list(paths, catalog, args):
         line += f"{source_label(e, pid, catalog, args.offline)}"
         if catalog and not args.offline:
             try:
-                latest = pick_version(find_plugin(catalog, pid))
+                latest = pick_version(find_plugin(catalog, pid),
+                                     allow_armv7=not (paths.is_windows or paths.is_mac))
                 if latest and latest.get("version") != e.get("version"):
                     line += f"  -> update to {latest.get('version')}"
             except SystemExit:
@@ -1393,32 +1556,37 @@ def main(argv=None):
     sp.add_argument("--kind", choices=["instrument", "effect"], help="filter by plug-in kind")
     sp.add_argument("--tag", help="filter by tag (e.g. drums)")
     sp.add_argument("--arch", default="all",
-                    help="only plug-ins with a build for this architecture (e.g. aarch64)")
+                    help="only plug-ins with a build for this architecture "
+                         "(aarch64 or armv7)")
     sp.add_argument("--limit", type=int, default=25, help="max results (0 = all)")
 
     sp = sub.add_parser("available", help="list all plug-ins available in the catalog",
                         formatter_class=fmt,
                         description="List every plug-in in the catalog, with its newest "
-                                    "aarch64 version and license.",
+                                    "supported version and license.",
                         epilog="examples:\n"
                                "  cab-manager available --arch aarch64\n"
+                               "  cab-manager available --arch armv7\n"
                                "  cab-manager available --kind effect --limit 10")
     sp.add_argument("--kind", choices=["instrument", "effect"], help="filter by plug-in kind")
     sp.add_argument("--tag", help="filter by tag (e.g. drums)")
     sp.add_argument("--arch", default="all",
-                    help="only plug-ins with a build for this architecture (e.g. aarch64)")
+                    help="only plug-ins with a build for this architecture "
+                         "(aarch64 or armv7)")
     sp.add_argument("--limit", type=int, default=0, help="max results (0 = all)")
 
     sp = sub.add_parser("info", help="show a plug-in and its versions", formatter_class=fmt,
                         description="Show a plug-in's author, license, summary and all "
-                                    "versions with aarch64 availability and glibc requirement.",
+                                    "versions with payload availability (vst2/clap/armv7) "
+                                    "and glibc requirement.",
                         epilog="example:\n  cab-manager info tr-6w6")
     sp.add_argument("plugin", help="plug-in id (see 'available'/'search')")
 
     sp = sub.add_parser("runtime", help="install or refresh the per-user bridge runtime",
                         formatter_class=fmt,
-                        description="Copy the runtime components (bridge, sysroot and CLAP "
-                                    "front-end on Linux; qemu-system-aarch64.exe, vmlinuz, "
+                        description="Copy the runtime components (aarch64 and armv7 "
+                                    "bridges, sysroots and the CLAP front-end on Linux; "
+                                    "qemu-system-aarch64.exe, vmlinuz, "
                                     "initramfs.cpio.gz and the front-end on Windows) into the "
                                     "per-user runtime dir, and refresh installed front-ends. "
                                     "Done automatically on the first install/update; run "
@@ -1434,6 +1602,8 @@ def main(argv=None):
                         formatter_class=fmt,
                         description="Download plug-ins from the catalog and install them into "
                                     "~/.clap as CLAP front-ends, including missing dependencies. "
+                                    "aarch64 builds are preferred; armv7 (32-bit) builds "
+                                    "install when no aarch64 build exists (Linux only). "
                                     "The bridge runtime is provisioned automatically on first use.",
                         epilog="examples:\n"
                                "  cab-manager install tr-6w6\n"
@@ -1444,9 +1614,9 @@ def main(argv=None):
     sp.add_argument("--beta", action="store_true", help="allow beta-channel builds")
     sp.add_argument("--force", action="store_true", help="reinstall even when already installed")
 
-    sp = sub.add_parser("update", help="update installed plug-ins to the newest aarch64 build",
+    sp = sub.add_parser("update", help="update installed plug-ins to the newest build",
                         formatter_class=fmt,
-                        description="Update installed plug-ins to the newest stable aarch64 "
+                        description="Update installed plug-ins to the newest stable "
                                     "build (or beta with --beta). With no arguments, updates all.",
                         epilog="examples:\n"
                                "  cab-manager update\n"

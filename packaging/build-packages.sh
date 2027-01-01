@@ -6,9 +6,9 @@
 # each package gets the right glibc baseline:
 #   RPM  -> Rocky Linux 8   (glibc 2.28; EL8/EL9, Fedora, recent openSUSE)
 #   DEB  -> Debian bookworm (glibc 2.36)
-# The aarch64 bridge and sysroot come from ./build.sh podman (bookworm
-# cross toolchain; aarch64 code runs under qemu-user, host glibc does not
-# matter for it).
+# The aarch64 and armv7 bridges and sysroots come from ./build.sh podman
+# (bookworm cross toolchain; guest code runs under qemu-user, host glibc
+# does not matter for it).
 #
 # Usage: packaging/build-packages.sh [rpm|deb|tar|all]   (default: all)
 # Output: dist/*.rpm, dist/*.deb, dist/*-linux-x86_64.tar.gz
@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 DIST=$ROOT/dist
-VERSION=0.7.0
+VERSION=0.8.0
 TARGET=${1:-all}
 
 need() { command -v "$1" >/dev/null || { echo "error: '$1' not found" >&2; exit 1; }; }
@@ -25,12 +25,14 @@ need podman
 
 have() { [ -e "$1" ]; }
 
-# --- prerequisites: aarch64 bridge, sysroot, cab-manager -------------------
-# Rebuild the bridge when missing OR stale (sources newer than the
+# --- prerequisites: bridges, sysroots, cab-manager -------------------------
+# Rebuild the bridges when missing OR stale (sources newer than the
 # binary), so a package never mixes components from different revisions.
 if ! have build/aarch64/bridge_aarch64 || ! have build/aarch64-sysroot/lib || \
-   [ -n "$(find src include tests/test_plugin.c -newer build/aarch64/bridge_aarch64 -print -quit 2>/dev/null)" ]; then
-  echo "== building aarch64 bridge + sysroot (podman, bookworm) =="
+   ! have build/armv7/bridge_armv7 || ! have build/armv7-sysroot/lib || \
+   [ -n "$(find src include tests/test_plugin.c -newer build/aarch64/bridge_aarch64 -print -quit 2>/dev/null)" ] || \
+   [ -n "$(find src include tests/test_plugin.c -newer build/armv7/bridge_armv7 -print -quit 2>/dev/null)" ]; then
+  echo "== building aarch64 + armv7 bridges + sysroots (podman, bookworm) =="
   ./build.sh podman
 fi
 # Always rebuild: the zipapp is instant and must pick up tools/cab_manager.py
@@ -46,14 +48,20 @@ stage_payload() { # $1 = stage dir
   local st=$1
   rm -rf "$st"
   mkdir -p "$st/usr/lib/clap-arm64-bridge/sysroot" \
+           "$st/usr/lib/clap-arm64-bridge/sysroot-armhf" \
            "$st/usr/bin" \
            "$st/usr/share/man/man1" "$st/usr/share/man/man7" \
            "$st/usr/share/doc/clap-arm64-bridge"
-  cp build/aarch64/bridge_aarch64 "$st/usr/lib/clap-arm64-bridge/"
+  cp build/aarch64/bridge_aarch64 build/armv7/bridge_armv7 \
+     "$st/usr/lib/clap-arm64-bridge/"
   (cd build/aarch64-sysroot && tar cf - --exclude='*.a' --exclude='*.o' \
      --exclude='gconv' --exclude='libasan*' --exclude='libc_malloc_debug*' \
      --exclude='libtsan*' --exclude='libubsan*' --exclude='libhwasan*' lib) \
     | (cd "$st/usr/lib/clap-arm64-bridge/sysroot" && tar xf -)
+  (cd build/armv7-sysroot && tar cf - --exclude='*.a' --exclude='*.o' \
+     --exclude='gconv' --exclude='libasan*' --exclude='libc_malloc_debug*' \
+     --exclude='libtsan*' --exclude='libubsan*' --exclude='libhwasan*' lib) \
+    | (cd "$st/usr/lib/clap-arm64-bridge/sysroot-armhf" && tar xf -)
   cp build/cab-manager "$st/usr/bin/cab-manager"
   gzip -9cn packaging/cab-manager.1        > "$st/usr/share/man/man1/cab-manager.1.gz"
   gzip -9cn packaging/clap-arm64-bridge.7  > "$st/usr/share/man/man7/clap-arm64-bridge.7.gz"

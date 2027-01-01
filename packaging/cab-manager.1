@@ -1,13 +1,14 @@
 .\" SPDX-License-Identifier: LGPL-3.0-or-later
-.TH CAB-MANAGER 1 "2027-01-01" "clap-arm64-bridge 0.7.0" "User Commands"
+.TH CAB-MANAGER 1 "2027-01-01" "clap-arm64-bridge 0.8.0" "User Commands"
 .SH NAME
-cab-manager \- browse the Open MPC catalog and install aarch64 plug-ins into ~/.clap
+cab-manager \- browse the Open MPC catalog and install aarch64/armv7 plug-ins into ~/.clap
 .SH SYNOPSIS
 .B cab-manager
 [--root DIR] [--catalog URL] [--refresh] COMMAND [ARGS]
 .SH DESCRIPTION
 .B cab-manager
-installs aarch64 (ARM64) Linux plug-ins (VST2 .so or CLAP .clap payloads)
+installs aarch64 (ARM64) and armv7 (32-bit ARM) Linux plug-ins (VST2 .so or
+CLAP .clap payloads; armv7 is VST2-only and Linux-only)
 from the Open MPC catalog (https://open-mpc.github.io) or a local
 file:// catalog into
 .I ~/.clap
@@ -20,7 +21,7 @@ payloads) or its own CLAP id (CLAP payloads, catalog key clap_id) so host
 and MPC identities match and projects transfer. The plug-in audio runs in
 a qemu-user process (see clap-arm64-bridge(7)).
 .PP
-The per-user runtime (bridge, sysroot, front-end) is installed automatically
+The per-user runtime (both bridges, both sysroots, front-end) is installed automatically
 on the first install/update, from the packaged location
 .IR /usr/lib/clap-arm64-bridge ,
 a prefix install, or a project build dir;
@@ -31,8 +32,8 @@ front-ends whose protocol may have changed.
 .TP
 .B available [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N]
 List all plug-ins available in the catalog (N = 0 lists all).
-ARCH filters to plug-ins with a build for that architecture (e.g. aarch64
-: what the bridge can run on an x86_64 host).
+ARCH filters to plug-ins with a build for that architecture (aarch64 or
+armv7).
 .TP
 .B search [QUERY] [--kind instrument|effect] [--tag TAG] [--arch ARCH] [--limit N]
 Search the catalog (N = 0 lists all; ARCH filters as above).
@@ -41,20 +42,24 @@ Search the catalog (N = 0 lists all; ARCH filters as above).
 Show a plug-in and its versions.
 .TP
 .B runtime [--from DIR]
-Install the bridge, aarch64 sysroot and CLAP front-end into the data dir.
+Install the bridges (bridge_aarch64, bridge_armv7), sysroots and CLAP
+front-end into the data dir. The armv7 pair is optional in the source.
 DIR defaults to CAB_RUNTIME_SRC, /usr/lib/clap-arm64-bridge (packaged
 install) or the project build directory.
 .TP
 .B install PLUGIN... [--version V] [--beta] [--force]
 Download and install into ~/.clap. Installs missing dependencies.
 On posix, also runs the payload briefly under qemu-user
-(bridge_aarch64 --describe) to read its own description for the config file;
+(bridge --describe, qemu-aarch64 or qemu-arm by payload arch) to read its
+own description for the config file;
 this executes the downloaded code as the user, like loading it in a DAW.
 Opt out with CAB_DESCRIBE=0 (the front-end then uses its generic
 description fallback).
 .TP
 .B update [PLUGIN...] [--beta] [--force]
-Update installed plug-ins to the newest stable aarch64 build.
+Update installed plug-ins to the newest stable build (aarch64 preferred;
+the installed arch is kept when the new version still offers it,
+otherwise the switch is announced; the uid identity is unchanged).
 .TP
 .B list [--offline]
 List installed plug-ins with their source (openmpc catalog, local file, or
@@ -84,7 +89,8 @@ DAW CLAP folder; installed front-ends and config files (keys incl. type and
 description, see clap-arm64-bridge(7)).
 .TP
 .I ~/.local/share/clap-arm64-bridge/
-Runtime (bridge_aarch64, sysroot, front-end), plug-in folders, registry.
+Runtime (bridge_aarch64, bridge_armv7, sysroot, sysroot-armhf, front-end),
+plug-in folders, registry.
 .TP
 .I ~/.cache/clap-arm64-bridge/
 Catalog and download cache.

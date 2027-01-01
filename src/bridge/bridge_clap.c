@@ -162,7 +162,7 @@ static const void* CLAP_ABI hostGetExtension(const clap_host_t* host, const char
  * BRIDGE_VERSION in src/host/clap_entry.cpp and packaging VERSION. */
 static const clap_host_t clapHost = {
     CLAP_VERSION, NULL,
-    "clap-arm64-bridge", "clap-arm64-bridge", "", "0.7.0",
+    "clap-arm64-bridge", "clap-arm64-bridge", "", "0.8.0",
     hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback
 };
 

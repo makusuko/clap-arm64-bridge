@@ -1,17 +1,22 @@
 # clap-arm64-bridge
 
-Run **aarch64 (ARM64) Linux VST2 and CLAP plug-ins (such as the Open MPC
-plug-ins built for Akai MPC OS standalones) on an x86_64 Linux, Windows or
-macOS host**, inside any CLAP-capable DAW (Bitwig, Reaper, Ardour, …) or
-CLAP host, the way [yabridge](https://github.com/robbert-vdh/yabridge) runs
-Windows VSTs under Wine: a native plug-in on the host side, the real plug-in
-in a separate process, audio and control over shared memory.
+Run **aarch64 (ARM64) and armv7 (32-bit ARM) Linux VST2 and CLAP plug-ins
+(such as the Open MPC plug-ins built for Akai MPC OS standalones) on an
+x86_64 Linux, Windows or macOS host**, inside any CLAP-capable DAW
+(Bitwig, Reaper, Ardour, …) or CLAP host, the way
+[yabridge](https://github.com/robbert-vdh/yabridge) runs Windows VSTs
+under Wine: a native plug-in on the host side, the real plug-in in a
+separate process, audio and control over shared memory. armv7 plug-ins
+run on Linux only (qemu-arm); Windows and macOS host aarch64 plug-ins.
 
 ## Status
 
-- **Linux (qemu-user transport): tested on real systems**: developed on
-  x86_64 Linux, installed and used in a real DAW (Bitwig); CI runs the
-  full suite on Debian bookworm.
+- **Linux (qemu-user transport): tested on real systems** (aarch64):
+  developed on x86_64 Linux, installed and used in a real DAW (Bitwig);
+  CI runs the full suite on Debian bookworm. armv7/32-bit (qemu-arm) is
+  covered by the same full suite plus a real armv7-only plug-in
+  (TinyFreaky, in the `./build.sh real` defaults); running an armv7
+  payload in a real DAW is still pending.
 - **Windows and macOS ports: proof of concept.** The host-side code is
   proven under [Wine](https://www.winehq.org/) (Win32 transport test,
   `./build.sh wintest`) and [Darling](https://www.darlinghq.org/) (full
@@ -33,10 +38,12 @@ in a separate process, audio and control over shared memory.
          native x86_64          shared memory, same page on both sides        emulated aarch64
 ```
 
-The DAW only ever sees a native x86_64 CLAP plug-in. The aarch64 plug-in runs
-under `qemu-aarch64` user-mode emulation; both processes map the same memfd,
+The DAW only ever sees a native x86_64 CLAP plug-in. The guest plug-in runs
+under `qemu-aarch64` (aarch64 payloads) or `qemu-arm` (armv7 payloads)
+user-mode emulation; both processes map the same memfd,
 so the kernel keys the shared futexes on the file page and a wake on one side
-reaches the other, across the emulation boundary.
+reaches the other, across the emulation boundary. The front-end picks the
+arch from the plug-in's ELF header (config key `arch` overrides).
 
 **Second transport (system VM, the Windows path).** Where qemu-user does not
 exist (Windows), the same protocol runs inside `qemu-system-aarch64`: a minimal
@@ -82,9 +89,9 @@ Working end to end (see `./build.sh test`), validated with the official
   `clap_host_params.rescan`) when values change, per the CLAP contract.
 - Verified against a test VST2 gain plug-in built for both architectures:
   the bridged aarch64 output matches the native x86_64 output **bit for bit**.
-- The protocol struct layout is verified identical on x86_64, aarch64 **and
-  Windows (MinGW)** at build time (`tests/layout_dump.c`, diffed by
-  `build.sh`; the MinGW dump runs under Wine).
+- The protocol struct layout is verified identical on x86_64, aarch64,
+  armv7 **and Windows (MinGW)** at build time (`tests/layout_dump.c`,
+  diffed by `build.sh`; the MinGW dump runs under Wine).
 - **Windows host side**: the front-end cross-builds with MinGW
   (`./build.sh windows`) and runs the system-VM transport natively,
   `CreateFileMapping` for the shared block, `CreateProcess` for
@@ -110,7 +117,8 @@ Working end to end (see `./build.sh test`), validated with the official
   the bridged plug-in. Wrappers install into
   `~/Library/Audio/Plug-Ins/CLAP` as bundles; the runtime lives in
   `~/Library/Application Support/ClapARMBridge`.
-- `cab-manager`: browse the Open MPC catalog and install aarch64 plug-ins
+- `cab-manager`: browse the Open MPC catalog and install aarch64 and armv7
+  plug-ins
   into `~/.clap` on Linux, `%LOCALAPPDATA%\Programs\Common\CLAP` on
   Windows or `~/Library/Audio/Plug-Ins/CLAP` on macOS (as .clap bundles),
   yabridgectl-style (below).
@@ -178,15 +186,42 @@ from catalogs whose version carries an `assets.clap` zip plus a `clap_id`
 (VST2 `assets.aarch64` keeps priority when a version ships both); the
 `list` output shows the format and the identity key.
 
+## armv7 (32-bit) plug-ins
+
+Many Open MPC catalog plug-ins ship **armv7 (armhf, 32-bit) builds**
+alongside or instead of aarch64 (128 of 708 catalog plug-ins are
+armv7-only). On Linux these run the same way through `qemu-arm`:
+
+- The protocol struct is fixed-width and lays out identically on armv7
+  (verified by the build's layout diff), so no protocol change was
+  needed; shared futexes cross the qemu-arm boundary like they do for
+  qemu-aarch64.
+- cab-manager prefers **aarch64** when a version ships both archs and
+  falls back to `assets.armv7` (VST2 zips; no armv7 CLAP assets exist)
+  when no aarch64 build exists. Updates keep the installed arch when
+  the new version still offers it; when it does not, cab-manager
+  announces the switch (the uid identity is unchanged).
+- The runtime and the packages carry both bridges and sysroots:
+  `bridge_aarch64` + `sysroot/` and `bridge_armv7` + `sysroot-armhf/`.
+  The front-end selects qemu/bridge/sysroot from the config file's
+  `arch` key (written by cab-manager) or the plug-in's ELF header.
+- The description marker reads `[arm32] ` for armv7 plug-ins (`[arm64] `
+  for aarch64); ids, names and file names stay 1:1 either way.
+- **Windows and macOS do not support armv7**: their system-VM transport
+  boots an aarch64 guest (qemu-system-aarch64 + arm64 kernel); a
+  qemu-system-arm guest with a 32-bit armhf kernel would be needed.
+  cab-manager refuses armv7 installs there with a clear message.
+
 ## Build
 
-Requires: a C++ compiler, an aarch64 cross compiler with its libc, and
-`qemu-aarch64` (or just **podman**, which this project uses by default):
+Requires: a C++ compiler, aarch64 and armv7 (armhf) cross compilers with
+their libcs, and `qemu-aarch64` + `qemu-arm` (or just **podman**, which
+this project uses by default):
 
 ```sh
 ./build.sh          # auto: podman (Debian bookworm image) when the local
                     # aarch64 sysroot is missing, else a local build
-./build.sh podman  # force the container build (bookworm + gcc-aarch64-linux-gnu)
+./build.sh podman  # force the container build (bookworm + cross toolchains)
 ./build.sh local   # build with the machine's own compilers
 ./build.sh test    # end-to-end tests with the fixture plug-in
 ./build.sh real    # tests with real Open MPC plug-ins (network; cached)
@@ -201,17 +236,19 @@ Requires: a C++ compiler, an aarch64 cross compiler with its libc, and
 `LIPO`); it produces `build/macos/clap-arm64-bridge.clap` (universal2
 bundle) and a universal2 `clap_host_test` for smoke tests.
 
-The podman build also exports the container's aarch64 sysroot to
-`build/aarch64-sysroot/`, trimmed to the runtime set (ELF loader +
-versioned shared libraries, ~6 MB; no headers, binaries or static libs),
-so `./build.sh test` runs the bridged binaries against the same libraries
-they were built with, on any host with qemu-user.
+The podman build also exports the container's sysroots to
+`build/aarch64-sysroot/` and `build/armv7-sysroot/`, trimmed to the
+runtime set (ELF loader + versioned shared libraries, ~6 MB each; no
+headers, binaries or static libs), so `./build.sh test` runs the bridged
+binaries against the same libraries they were built with, on any host
+with qemu-user.
 
 ## Testing
 
 - `./build.sh test`: bridge end-to-end (bridged output vs the native x86_64
   build, bit for bit) over **both** transports (memfd+futex and the polling
-  transport), the CLAP front-end host test, the protocol layout diff, and a
+  transport), for **both guest archs** (aarch64 via qemu-aarch64, armv7 via
+  qemu-arm), the CLAP front-end host test, the protocol layout diff, and a
   state round trip. Everything must print `RESULT: ALL PASS`.
 - `tests/vm-test.sh GUEST_IMAGE_DIR`: the system-VM path: boots an aarch64
   guest under qemu-system-aarch64 with an ivshmem shared region and runs the
@@ -267,10 +304,12 @@ they were built with, on any host with qemu-user.
   script); on real Windows the front-end launches qemu-system-aarch64.exe
   directly. Uses a dedicated `WINEPREFIX` (default
   `~/.cache/cab-wineprefix`, override with `CAB_WINEPREFIX`).
-- `./build.sh real [plugin-id ...]`: installs real aarch64 plug-ins
-  **through cab-manager itself** into `build/real-root/` (downloads
-  cached there; default Open MPC set `poli-shhhhh` + `sinwarp`, override
-  with `CAB_REAL_PLUGINS` or arguments), plus any local fixture catalogs
+- `./build.sh real [plugin-id ...]`: installs real aarch64 and armv7
+  plug-ins **through cab-manager itself** into `build/real-root/`
+  (downloads cached there; default Open MPC set `poli-shhhhh` +
+  `sinwarp` + `tinyfreaky` (armv7-only, proves the qemu-arm path with a
+  real payload), override with `CAB_REAL_PLUGINS` or arguments), plus
+  any local fixture catalogs
   under `tests/fixtures/*/catalog.json` (currently `melodee-modules`, a
   real aarch64 CLAP plug-in; a fixture's `payload-extra/` tree is staged
   beside the installed payload, e.g. its `.mmod` synth modules). Then
@@ -309,7 +348,9 @@ Artifacts:
 |---|---|
 | `build/x86_64/clap-arm64-bridge.clap` | the CLAP front-end (load this in the DAW) |
 | `build/x86_64/bridge_aarch64` | the aarch64 bridge process (keep next to the .clap) |
+| `build/x86_64/bridge_armv7` | the armv7 bridge process (qemu-arm) |
 | `build/aarch64/test_gain.so` | the aarch64 test plug-in |
+| `build/armv7/test_gain.so` | the armv7 test plug-in |
 | `build/windows/clap-arm64-bridge.clap` | the Windows front-end (MinGW DLL) |
 | `build/windows/win-test.exe` | the Windows transport test harness |
 
@@ -371,8 +412,9 @@ catalog and yabridgectl-style install/update:
 ```sh
 ./build/cab-manager available                   # list everything in the catalog
 ./build/cab-manager available --arch aarch64   # ...only what the bridge can run
+./build/cab-manager available --arch armv7      # ...only 32-bit ARM builds
 ./build/cab-manager search 606                 # browse the catalog
-./build/cab-manager info tr-6w6                # versions, aarch64 availability
+./build/cab-manager info tr-6w6                # versions, payload availability
 ./build/cab-manager install tr-6w6             # download + install into ~/.clap
 ./build/cab-manager update                     # bring everything up to date
 ./build/cab-manager list                       # installed + source + updates
@@ -387,23 +429,26 @@ catalog), or `manual` (a front-end in `~/.clap` that cab-manager did not
 install: its config file is read for name/uid when present). Legacy
 installs without a recorded source are inferred from catalog membership.
 
-On the first `install`/`update`, the runtime (bridge, aarch64 sysroot,
-front-end) is copied **automatically** into `~/.local/share/clap-arm64-bridge`
-, from the packaged location `/usr/lib/clap-arm64-bridge` (RPM/DEB), a
-prefix/tarball install, or the project build dir. `cab-manager runtime`
-re-runs this manually, e.g. after upgrading the package (it also refreshes
-installed front-ends, whose protocol may have changed).
+On the first `install`/`update`, the runtime (both bridges, both sysroots,
+front-end) is copied **automatically** into
+`~/.local/share/clap-arm64-bridge`, from the packaged location
+`/usr/lib/clap-arm64-bridge` (RPM/DEB), a prefix/tarball install, or the
+project build dir. `cab-manager runtime` re-runs this manually, e.g. after
+upgrading the package (it also refreshes installed front-ends, whose
+protocol may have changed).
 
 How an install works: the manager reads the catalog
 (`https://open-mpc.github.io/catalog.json`), picks the newest stable version
-with an `aarch64` asset, downloads the release zip, verifies its sha256,
+with an `aarch64`, `clap` or `armv7` asset (aarch64 preferred when a version
+ships several), downloads the release zip, verifies its sha256,
 unpacks the **whole plug-in folder** (engines find their data next to the
 `.so`), and registers a per-plug-in front-end in `~/.clap`: a copy of
 `clap-arm64-bridge.clap` plus a `<name>.clap.conf` file. The CLAP plug-in
-id carries the plug-in's **real VST2 uid** from the aarch64 build's manifest
+id carries the plug-in's **real VST2 uid** from the guest build's manifest
 (e.g. `dev.clap-arm64-bridge.4772496e` for Grit In), so the host plug-in
-keeps the MPC plug-in's identity and projects transfer. Rescan the DAW's
-plug-in list after installing.
+keeps the MPC plug-in's identity and projects transfer. The config file
+records the guest arch (`arch = aarch64|armv7`) and the matching
+bridge/sysroot/qemu paths. Rescan the DAW's plug-in list after installing.
 
 CLAP payloads install the same way from catalogs whose version carries an
 `assets.clap` zip (an aarch64 `.clap` inside) plus a `clap_id` (the plug-in's
@@ -412,7 +457,7 @@ gets `clap_id = ...` instead of `uid = ...` and the front-end id is that CLAP
 id verbatim. A version shipping both assets installs the VST2 one. Local
 catalogs (`--catalog file://...`) work for CLAP payloads too.
 
-### State and project transfer (x86_64 host ↔ arm64 MPC)
+### State and project transfer (x86_64 host ↔ arm MPC)
 
 The `clap.state` blob **is the plug-in's raw VST2 chunk**, passed through
 verbatim in both directions, for plug-ins with VST2 chunk support.
@@ -490,14 +535,16 @@ transfer regardless of markers.
 
 ### Manual path: environment variables
 
-Point the front-end at the aarch64 VST2 `.so` to host, through environment
-variables (a bridged plug-in has no GUI of its own yet):
+Point the front-end at the aarch64 or armv7 VST2 `.so` to host, through
+environment variables (a bridged plug-in has no GUI of its own yet):
 
 ```sh
 export CAB_PLUGIN=/path/to/openmpc-plugin.aarch64.so   # required
-export CAB_QEMU=qemu-aarch64                            # default
+export CAB_QEMU=qemu-aarch64                            # default; qemu-arm for armv7
 export CAB_SYSROOT=$PWD/build/aarch64-sysroot           # default: /usr/aarch64-linux-gnu
 export CAB_BRIDGE=$PWD/build/x86_64/bridge_aarch64      # default: next to the .clap
+export CAB_ARCH=aarch64                                 # optional; default: detected
+from                                                    # the plug-in's ELF header
 export CAB_TRACE=1                                     # optional lifecycle trace
 ```
 
@@ -565,6 +612,10 @@ builds it and uploads it as an artifact.
 
 ## Known limitations
 
+- **armv7 plug-ins are Linux-only.** The Windows/macOS system-VM transport
+  boots an aarch64 guest; hosting armv7 payloads there needs a
+  qemu-system-arm guest with a 32-bit armhf kernel (not implemented).
+  cab-manager refuses armv7 installs on Windows/macOS with a clear message.
 - **Plug-in writes are confined to the plug-in's own payload tree.** On
   every platform a bridged plug-in may write only inside the directory
   tree it ships in (its payload directory, data subdirectories

@@ -1,17 +1,23 @@
 .\" SPDX-License-Identifier: LGPL-3.0-or-later
-.TH CLAP-ARM64-BRIDGE 7 "2027-01-01" "clap-arm64-bridge 0.7.0" "Miscellaneous"
+.TH CLAP-ARM64-BRIDGE 7 "2027-01-01" "clap-arm64-bridge 0.8.0" "Miscellaneous"
 .SH NAME
-clap-arm64-bridge \- run aarch64 VST2 and CLAP plug-ins on x86_64 Linux hosts
+clap-arm64-bridge \- run aarch64 and armv7 VST2/CLAP plug-ins on x86_64 Linux hosts
 .SH DESCRIPTION
 .B clap-arm64-bridge
-hosts one aarch64 (ARM64) Linux plug-in (a VST2 plug-in such as an Open
-MPC plug-in built for Akai MPC OS standalones, or a CLAP plug-in) inside
-CLAP-capable DAWs on x86_64 Linux. A native x86_64 CLAP front-end
+hosts one aarch64 (ARM64) or armv7 (32-bit ARM) Linux plug-in (a VST2
+plug-in such as an Open MPC plug-in built for Akai MPC OS standalones,
+or a CLAP plug-in; armv7 is VST2-only) inside CLAP-capable DAWs on x86_64
+Linux. A native x86_64 CLAP front-end
 .I clap-arm64-bridge.clap
 talks over a shared memfd + futex protocol to
 .I bridge_aarch64
-, which dlopen()s the real plug-in and runs it under qemu-user
-emulation. The DAW only ever sees a native CLAP plug-in.
+or
+.IR bridge_armv7 ,
+which dlopen()s the real plug-in and runs it under qemu-user emulation
+(qemu-aarch64 or qemu-arm). The DAW only ever sees a native CLAP plug-in.
+The guest arch comes from the config key
+.I arch
+or, when unset, the plug-in's ELF header.
 .PP
 Plug-ins are installed with
 .BR cab-manager (1)
@@ -19,7 +25,7 @@ from the Open MPC catalog into
 .IR ~/.clap .
 Each install is a copy of the front-end plus a
 .I <name>.clap.conf
-Keys: plugin, bridge, sysroot, qemu (always); uid or clap_id,
+Keys: plugin, bridge, sysroot, qemu (always); arch (Linux); uid or clap_id,
 id, name, type, description, runtime (as applicable; runtime is written
 on Windows/macOS). The CLAP plug-in
 id carries the plug-in's real VST2 uid (VST2 payloads) or its own CLAP id
@@ -32,14 +38,15 @@ and not MPC-transferable. CLAP payloads keep their own parameter ids,
 ranges, note ids and state blobs; the guest synthesizes a parameter dump
 when a CLAP plug-in has no clap.state extension.
 .PP
-The descriptor description carries the bridge marker as a prefix,
-"[arm64] ", with three tiers, first match wins: the guest's own
-description (config key description, extracted by cab-manager at install
-time with bridge_aarch64 --describe under qemu-user, Linux only, opt-out
-CAB_DESCRIBE=0; dropped when equal to the plug-in name; the descriptor
-is static, so a live guest query cannot work), then "[arm64] <name>,
-bridged, <kind>" (config key type, the catalog kind), then "[arm64]
-<name>, bridged by clap-arm64-bridge <version>". The id, the display
+The descriptor description carries the bridge marker as a prefix
+("[arm64] " for aarch64, "[arm32] " for armv7), with three tiers,
+first match wins: the guest's own description (config key description,
+extracted by cab-manager at install time with bridge --describe under
+qemu-user, Linux only, opt-out CAB_DESCRIBE=0; dropped when equal to the
+plug-in name; the descriptor is static, so a live guest query cannot
+work), then "<marker><name>, bridged, <kind>" (config key type, the
+catalog kind), then "<marker><name>, bridged by clap-arm64-bridge
+<version>". The id, the display
 name and the file names stay 1:1 with the device: .flp matches plug-ins
 by name and .dawproject imports synthesize the plug-in path from the
 device name, so a name marker would break project resolution; no project
@@ -55,7 +62,8 @@ only (no note outputs, no plug-in to host events), and no GUI.
 .SH FILES
 .TP
 .I /usr/lib/clap-arm64-bridge/
-Packaged runtime: front-end, bridge_aarch64, aarch64 sysroot.
+Packaged runtime: front-end, bridge_aarch64 + aarch64 sysroot,
+bridge_armv7 + armhf sysroot (sysroot-armhf).
 .TP
 .I ~/.clap/
 Installed per-plug-in front-ends and config files.
@@ -63,7 +71,9 @@ Installed per-plug-in front-ends and config files.
 .I ~/.local/share/clap-arm64-bridge/
 Per-user runtime copy, plug-in folders, registry.
 .SH REQUIREMENTS
-qemu-user (qemu-aarch64) and python3 (for cab-manager).
+qemu-user (qemu-aarch64 and qemu-arm) and python3 (for cab-manager).
+armv7 plug-ins are Linux-only: the Windows/macOS system-VM transport
+hosts aarch64 guests only.
 .SH LIMITATIONS
 Linux only; no GUI extension (DAW generic UI); 32-bit float audio, one
 audio port per direction, up to 8 channels, 16384 frames; parameter
