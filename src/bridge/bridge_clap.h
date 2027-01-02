@@ -48,3 +48,11 @@ uint32_t clap_take_requests(void);
 /* clap_describe: print the CLAP descriptor(s) of an already-dlopened
  * image (the --describe PLUGIN mode). Returns 0 ok, -1 failed. */
 int clap_describe(void* library, const char* path);
+
+/* --describe output helpers, defined in bridge_main.c: the metadata
+ * fd (stdout duplicated before dlopen, fd 1 pointed at stderr so
+ * plug-in printf cannot forge lines) and the key printers with \xHH
+ * escaping. */
+extern int describeFd;
+void describeKey(const char* key, const char* value);
+void describeInt(const char* key, long long value);

@@ -133,6 +133,13 @@ static intptr_t dispatch(Vst2Effect* e, int32_t opcode, int32_t index, intptr_t 
         strcpy((char*)ptr, "clap-arm64-bridge");
         return 0;
     case VST2_OP_GET_PRODUCT_STRING:
+        if (getenv("CAB_TEST_DESCRIBE_ESCAPE")) {
+            /* Describe escaping test: '#', backslash, two bytes
+             * >= 0x80 (UTF-8 é) and a newline must come out as \xHH
+             * so the line grammar survives them. */
+            memcpy(ptr, "a#b\\c\xc3\xa9\n", 9);
+            return 0;
+        }
         strcpy((char*)ptr, "Test Gain");
         return 0;
     case VST2_OP_GET_VENDOR_VERSION:

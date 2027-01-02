@@ -15,6 +15,7 @@
  * params/latency/log/thread-check are absent (no thread-pool, timer or
  * posix-fd support); clap_param_info_t.module strings are dropped; the
  * param cookie travels as opaque bits and is only dereferenced here. */
+#define _GNU_SOURCE /* dprintf */
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -829,19 +830,24 @@ int clap_describe(void* library, const char* path)
     const clap_plugin_factory_t* f =
         (const clap_plugin_factory_t*)e->get_factory(CLAP_PLUGIN_FACTORY_ID);
     uint32_t n = f ? f->get_plugin_count(f) : 0;
-    printf("format: clap\n");
+    dprintf(describeFd, "format: clap\n");
+    int records = 0;
     for (uint32_t i = 0; i < n; i++) {
         const clap_plugin_descriptor_t* d = f->get_plugin_descriptor(f, i);
         if (!d)
             continue;
-        printf("id: %s\n", d->id ? d->id : "");
-        printf("name: %s\n", d->name ? d->name : "");
-        printf("vendor: %s\n", d->vendor ? d->vendor : "");
-        printf("version: %s\n", d->version ? d->version : "");
-        printf("description: %s\n", d->description ? d->description : "");
+        /* One separator between descriptors; the first record follows
+         * the format line directly. */
+        if (records++)
+            dprintf(describeFd, "--cab-describe-record\n");
+        describeKey("id", d->id);
+        describeKey("name", d->name);
+        describeKey("vendor", d->vendor);
+        describeKey("version", d->version);
+        describeKey("description", d->description);
         if (d->features)
             for (const char* const* feat = d->features; *feat; feat++)
-                printf("feature: %s\n", *feat);
+                describeKey("feature", *feat);
     }
     e->deinit();
     return n ? 0 : -1;

@@ -183,7 +183,14 @@ shared memory between them. See README.md for the architecture.
   probes, presets and callbacks stay in clap_entry.cpp. Config key
   `clap_id` (env CAB_CLAP_ID) makes the front-end id the guest's own CLAP
   id verbatim. `bridge_aarch64 --describe PLUGIN` prints
-  format+identity+description. Descriptor marker: the description carries
+  format+identity+description inside `--cab-describe-begin v1` /
+  `--cab-describe-end` markers (one `--cab-describe-record` separator
+  between CLAP descriptors), values \xHH-escaped (control chars, '#',
+  backslash, bytes >= 0x80), written to a stdout duplicate made before
+  dlopen with fd 1 pointed at stderr so plug-in printf cannot forge
+  lines. VST2 records also carry vendor/product, versions, category,
+  flags, channel/param/program counts, delay, chunk sizes and
+  param_defaults (4 bytes LE per parameter, capped at 4096). Descriptor marker: the description carries
   a "[arm64] " prefix with the guest's own description (config key
   `description`, extracted by cab-manager at install time via
   `bridge_aarch64 --describe`, Linux only, opt-out CAB_DESCRIBE=0; the

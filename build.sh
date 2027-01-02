@@ -211,14 +211,37 @@ run_tests() {
         CAB_BRIDGE_VERSION="$BRIDGE_VERSION" \
         ./build/x86_64/clap_frontend_clap_test ./build/x86_64/clap-arm64-bridge.clap
     echo "== guest --describe (VST2 + CLAP fixtures) =="
+    desc_tmp=$(mktemp -d)
     "$QEMU" -L "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" --describe \
-        "$PWD/build/aarch64/test_gain.so" \
-        | grep -q "^description: Test Gain$" \
-        || { echo "FAIL: --describe VST2 description line" >&2; exit 1; }
+        "$PWD/build/aarch64/test_gain.so" > "$desc_tmp/vst2.txt"
     "$QEMU" -L "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" --describe \
-        "$PWD/build/aarch64/test_gain.clap" \
-        | grep -q "^description: Test plug-in for the CLAP guest mode$" \
-        || { echo "FAIL: --describe CLAP description line" >&2; exit 1; }
+        "$PWD/build/aarch64/test_gain.clap" > "$desc_tmp/clap.txt"
+    # Record grammar: begin/end markers, format once, metadata keys.
+    for pat in "^--cab-describe-begin v1$" "^--cab-describe-end$" "^format: vst2$" \
+               "^uid: 43414247$" "^vendor_version: 1234$" "^effect_version: 42$" \
+               "^vst_version: 2400$" "^category: 1$" "^flags: 00000010$" \
+               "^ins: 2$" "^outs: 2$" "^params: 1$" "^programs: 1$" \
+               "^chunk_bank: 4$" "^chunk_program: 8$" \
+               "^param_defaults: 0000803f$" "^meta_version: 1$"; do
+        grep -q "$pat" "$desc_tmp/vst2.txt" \
+            || { echo "FAIL: --describe VST2 missing '$pat'" >&2; cat "$desc_tmp/vst2.txt" >&2; rm -rf "$desc_tmp"; exit 1; }
+    done
+    grep "^description: Test Gain$" "$desc_tmp/vst2.txt" > /dev/null \
+        || { echo "FAIL: --describe VST2 description line" >&2; rm -rf "$desc_tmp"; exit 1; }
+    for pat in "^--cab-describe-begin v1$" "^--cab-describe-end$" "^format: clap$" \
+               "^id: dev.clap-arm64-bridge.test-clap$" "^feature: audio-effect$" \
+               "^feature: stereo$"; do
+        grep -q "$pat" "$desc_tmp/clap.txt" \
+            || { echo "FAIL: --describe CLAP missing '$pat'" >&2; cat "$desc_tmp/clap.txt" >&2; rm -rf "$desc_tmp"; exit 1; }
+    done
+    grep "^description: Test plug-in for the CLAP guest mode$" "$desc_tmp/clap.txt" > /dev/null \
+        || { echo "FAIL: --describe CLAP description line" >&2; rm -rf "$desc_tmp"; exit 1; }
+    # Escaping: '#', backslash, bytes >= 0x80 and a newline come out as \xHH.
+    CAB_TEST_DESCRIBE_ESCAPE=1 "$QEMU" -L "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
+        --describe "$PWD/build/aarch64/test_gain.so" > "$desc_tmp/esc.txt"
+    grep -qF 'product: a\x23b\x5cc\xc3\xa9\x0a' "$desc_tmp/esc.txt" \
+        || { echo "FAIL: --describe escaping" >&2; cat "$desc_tmp/esc.txt" >&2; rm -rf "$desc_tmp"; exit 1; }
+    rm -rf "$desc_tmp"
     echo "== CLAP front-end test (config file driven) =="
     cfgdir=$(mktemp -d)
     cp ./build/x86_64/clap-arm64-bridge.clap "$cfgdir/wrapper.clap"
@@ -268,11 +291,11 @@ EOF
         echo "== armv7 guest --describe (VST2 + CLAP fixtures) =="
         "$QEMU_ARM" -L "$SYSROOT_ARM" "$PWD/build/armv7/bridge_armv7" --describe \
             "$PWD/build/armv7/test_gain.so" \
-            | grep -q "^description: Test Gain$" \
+            | grep "^description: Test Gain$" > /dev/null \
             || { echo "FAIL: armv7 --describe VST2 description line" >&2; exit 1; }
         "$QEMU_ARM" -L "$SYSROOT_ARM" "$PWD/build/armv7/bridge_armv7" --describe \
             "$PWD/build/armv7/test_gain.clap" \
-            | grep -q "^description: Test plug-in for the CLAP guest mode$" \
+            | grep "^description: Test plug-in for the CLAP guest mode$" > /dev/null \
             || { echo "FAIL: armv7 --describe CLAP description line" >&2; exit 1; }
         echo "== armv7 CLAP front-end test (config file driven) =="
         cfgdir=$(mktemp -d)

@@ -653,6 +653,35 @@ def _valid_description(val):
     return True
 
 
+def _describe_unescape(value):
+    """Rebuild the bytes from the --describe transport escaping
+    (\\xHH) and decode them (strict UTF-8, cp1252 fallback). Only
+    applied to marker-framed output: marker-less output from older
+    runtimes is raw, and a literal backslash must not be mis-decoded."""
+    out = bytearray()
+    i = 0
+    n = len(value)
+    while i < n:
+        if value[i] == "\\" and i + 3 < n and value[i + 1] == "x":
+            try:
+                out.append(int(value[i + 2:i + 4], 16))
+                i += 4
+                continue
+            except ValueError:
+                pass
+        ch = value[i]
+        if ord(ch) < 128:
+            out.append(ord(ch))
+        else:
+            out.extend(ch.encode("utf-8"))
+        i += 1
+    raw = bytes(out)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", "replace")
+
+
 def describe_payload(paths, payload):
     """The payload's own descriptions, via the matching bridge --describe
     under qemu-user (bridge_aarch64/qemu-aarch64 for aarch64 payloads,
@@ -705,13 +734,19 @@ def describe_payload(paths, payload):
     if proc.returncode != 0:
         info(f"describe: guest exited with status {proc.returncode}")
         return []
+    # Marker-framed output (current runtimes) is \xHH-escaped; older
+    # runtimes print raw lines and are parsed as-is.
+    marked = "--cab-describe-begin" in out
     records = []
     cur_id = ""
     for line in out.splitlines():
         if line.startswith("id:"):
             cur_id = line[len("id:"):].strip()
+            if marked:
+                cur_id = _describe_unescape(cur_id)
         elif line.startswith("description:"):
-            records.append((cur_id, line[len("description:"):].strip()))
+            raw = line[len("description:"):].strip()
+            records.append((cur_id, _describe_unescape(raw) if marked else raw))
     return records
 
 

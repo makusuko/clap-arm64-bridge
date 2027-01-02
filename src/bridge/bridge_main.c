@@ -450,56 +450,186 @@ static int cmdGetState(void)
     return 0;
 }
 
+/* ---- --describe output ----
+ *
+ * Metadata fd: stdout is duplicated before dlopen and fd 1 is pointed
+ * at stderr, so plug-in code running in this process (dlopen
+ * constructors, the entry point) cannot forge metadata lines with an
+ * accidental printf. Never restored; the process exits after
+ * --describe. A deliberately malicious same-process plug-in can still
+ * write to the saved fd (the payload already runs as the user). */
+int describeFd = -1; /* extern for bridge_clap.c (bridge_clap.h) */
+
+static int describeOutputBegin(void)
+{
+    fflush(stdout);
+    describeFd = dup(STDOUT_FILENO);
+    if (describeFd < 0) {
+        perror("bridge: dup stdout");
+        return -1;
+    }
+    if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        perror("bridge: dup2 stderr");
+        close(describeFd);
+        describeFd = -1;
+        return -1;
+    }
+    return 0;
+}
+
+/* Escape one string into dst (cap bytes): control characters, '#',
+ * '\\' and every byte >= 0x80 become \xHH, so the line-based record
+ * grammar survives any plug-in string and the parser can rebuild the
+ * exact bytes. The output is pure ASCII. */
+static void describeEscape(char* dst, size_t cap, const char* s)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)s; *p && n + 4 < cap; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f || c == '#' || c == '\\' || c >= 0x80) {
+            dst[n++] = '\\';
+            dst[n++] = 'x';
+            dst[n++] = hex[c >> 4];
+            dst[n++] = hex[c & 0xf];
+        } else {
+            dst[n++] = (char)c;
+        }
+    }
+    dst[n] = '\0';
+}
+
+void describeKey(const char* key, const char* value)
+{
+    char esc[2048];
+    describeEscape(esc, sizeof esc, value ? value : "");
+    dprintf(describeFd, "%s: %s\n", key, esc);
+}
+
+void describeInt(const char* key, long long value)
+{
+    dprintf(describeFd, "%s: %lld\n", key, value);
+}
+
+/* Upper bound for the param_defaults blob (4 bytes hex-encoded per
+ * parameter): keeps the describe output bounded for plug-ins with
+ * extreme parameter counts; the parser sees param_defaults_partial. */
+#define DESCRIBE_MAX_PARAMS 4096
+
+/* VST2 metadata record. The guest only reports values; cab-manager
+ * validates and rejects (uid 0, ins/outs over the channel limit,
+ * negative counts) with the stated reason. */
+static int describeVst2(Vst2EntryPoint entryPt, const char* path)
+{
+    Vst2Effect* e = entryPt(hostCallback);
+    if (!e || e->magic != VST2_MAGIC) {
+        fprintf(stderr, "bridge: %s: bad VST2 effect\n", path);
+        return 1;
+    }
+    /* 256-byte buffers with a forced NUL: JUCE plug-ins write 65
+     * bytes into 64-byte buffers. */
+    char name[256] = { 0 }, product[256] = { 0 }, vendor[256] = { 0 };
+    e->dispatcher(e, VST2_OP_OPEN, 0, 0, NULL, 0.0f);
+    e->dispatcher(e, VST2_OP_GET_EFFECT_NAME, 0, 0, name, 0.0f);
+    /* VST2 has no description field; the product string is the
+     * plug-in's own descriptive text, but it is often the suite or
+     * vendor product ("MPC Plugins"), which carries less information
+     * than the kind fallback: print it only when it differs from both
+     * the effect name and the vendor string. */
+    e->dispatcher(e, VST2_OP_GET_PRODUCT_STRING, 0, 0, product, 0.0f);
+    e->dispatcher(e, VST2_OP_GET_VENDOR_STRING, 0, 0, vendor, 0.0f);
+    name[sizeof name - 1] = 0;
+    product[sizeof product - 1] = 0;
+    vendor[sizeof vendor - 1] = 0;
+    const char* desc = (strcmp(product, name) && strcmp(product, vendor))
+        ? product : "";
+    dprintf(describeFd, "format: vst2\n");
+    dprintf(describeFd, "uid: %08x\n", (uint32_t)e->uniqueId);
+    describeKey("name", name);
+    describeKey("vendor", vendor);
+    describeKey("product", product);
+    describeKey("description", desc);
+    describeInt("vendor_version",
+                e->dispatcher(e, VST2_OP_GET_VENDOR_VERSION, 0, 0, NULL, 0.0f));
+    describeInt("effect_version", e->version);
+    describeInt("vst_version",
+                e->dispatcher(e, VST2_OP_GET_VST_VERSION, 0, 0, NULL, 0.0f));
+    describeInt("category",
+                e->dispatcher(e, VST2_OP_GET_PLUG_CATEGORY, 0, 0, NULL, 0.0f));
+    dprintf(describeFd, "flags: %08x\n", (uint32_t)e->flags);
+    describeInt("ins", e->numInputs);
+    describeInt("outs", e->numOutputs);
+    describeInt("params", e->numParams);
+    describeInt("programs", e->numPrograms);
+    describeInt("delay", e->initialDelay);
+    /* Chunk sizes: effGetChunk index 0 = bank, 1 = program; a
+     * non-positive return means no chunk. Only the sizes are read --
+     * the second call may invalidate the first chunk's pointer. */
+    void* chunk = NULL;
+    intptr_t bank = e->dispatcher(e, VST2_OP_GET_CHUNK, 0, 0, &chunk, 0.0f);
+    chunk = NULL;
+    intptr_t prog = e->dispatcher(e, VST2_OP_GET_CHUNK, 1, 0, &chunk, 0.0f);
+    describeInt("chunk_bank", bank > 0 ? (long long)bank : -1);
+    describeInt("chunk_program", prog > 0 ? (long long)prog : -1);
+    /* param_defaults: 4 bytes little-endian per parameter index --
+     * the wrapper's pre-start getParameter cache (no stall, no faked
+     * zeros before the guest starts). */
+    int32_t nparams = e->numParams;
+    if (nparams < 0)
+        nparams = 0;
+    int32_t listed = nparams > DESCRIBE_MAX_PARAMS ? DESCRIBE_MAX_PARAMS : nparams;
+    dprintf(describeFd, "param_defaults: ");
+    for (int32_t i = 0; i < listed; i++) {
+        float v = e->getParameter(e, i);
+        uint32_t bits;
+        memcpy(&bits, &v, 4);
+        dprintf(describeFd, "%02x%02x%02x%02x",
+                bits & 0xff, (bits >> 8) & 0xff, (bits >> 16) & 0xff, (bits >> 24) & 0xff);
+    }
+    dprintf(describeFd, "\n");
+    if (listed < nparams)
+        describeInt("param_defaults_partial", 1);
+    describeInt("meta_version", 1);
+    e->dispatcher(e, VST2_OP_CLOSE, 0, 0, NULL, 0.0f);
+    return 0;
+}
+
 /* --describe PLUGIN: print the plug-in's format, identity and
  * description, then exit. Used by the tests, for manual inspection, and
  * by cab-manager at install time on Linux to fill the config file's
  * description key (opt-out: CAB_DESCRIBE=0; format verification itself
  * scans the ELF symbol table instead, so it also works on hosts without
- * qemu-user). No shared memory involved. */
+ * qemu-user). No shared memory involved.
+ *
+ * Output grammar: one "--cab-describe-begin v1" / "--cab-describe-end"
+ * pair around the whole output, "format:" once at the top, and one
+ * "--cab-describe-record" separator between descriptors (the CLAP path
+ * loops). Values are \xHH-escaped (see describeEscape). */
 static int describePlugin(const char* path)
 {
+    if (describeOutputBegin() != 0)
+        return 1;
     void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
         fprintf(stderr, "bridge: dlopen %s: %s\n", path, dlerror());
         return 1;
     }
-    int rc = 1;
-    if (dlsym(lib, "clap_entry")) {
-        rc = clap_describe(lib, path) == 0 ? 0 : 1;
-    } else {
-        Vst2EntryPoint entryPt = (Vst2EntryPoint)dlsym(lib, "VSTPluginMain");
-        if (entryPt) {
-            Vst2Effect* e = entryPt(hostCallback);
-            if (e && e->magic == VST2_MAGIC) {
-                /* 256-byte buffers with a forced NUL: JUCE plug-ins
-                 * write 65 bytes into 64-byte buffers. */
-                char name[256] = { 0 }, product[256] = { 0 }, vendor[256] = { 0 };
-                e->dispatcher(e, VST2_OP_OPEN, 0, 0, NULL, 0.0f);
-                e->dispatcher(e, VST2_OP_GET_EFFECT_NAME, 0, 0, name, 0.0f);
-                /* VST2 has no description field; the product string is
-                 * the plug-in's own descriptive text, but it is often the
-                 * suite or vendor product ("MPC Plugins"), which carries
-                 * less information than the kind fallback: print it only
-                 * when it differs from both the effect name and the
-                 * vendor string. */
-                e->dispatcher(e, VST2_OP_GET_PRODUCT_STRING, 0, 0, product, 0.0f);
-                e->dispatcher(e, VST2_OP_GET_VENDOR_STRING, 0, 0, vendor, 0.0f);
-                name[sizeof name - 1] = 0;   /* a plug-in writing a full
-                 * buffer without a terminator must not overread the stack */
-                product[sizeof product - 1] = 0;
-                vendor[sizeof vendor - 1] = 0;
-                const char* desc = (strcmp(product, name) && strcmp(product, vendor))
-                    ? product : "";
-                printf("format: vst2\nuid: %08x\nname: %s\ndescription: %s\n",
-                       (uint32_t)e->uniqueId, name, desc);
-                e->dispatcher(e, VST2_OP_CLOSE, 0, 0, NULL, 0.0f);
-                rc = 0;
-            }
-        }
-    }
-    dlclose(lib);
-    if (rc)
+    /* Format detection by entry symbol, as in cmdOpen: clap_entry
+     * means a CLAP plug-in, VSTPluginMain a VST2 one. */
+    int isClap = dlsym(lib, "clap_entry") != NULL;
+    Vst2EntryPoint entryPt = isClap ? NULL
+        : (Vst2EntryPoint)dlsym(lib, "VSTPluginMain");
+    if (!isClap && !entryPt) {
         fprintf(stderr, "bridge: %s: neither a CLAP nor a VST2 plug-in\n", path);
+        dlclose(lib);
+        return 1;
+    }
+    dprintf(describeFd, "--cab-describe-begin v1\n");
+    int rc = isClap ? (clap_describe(lib, path) == 0 ? 0 : 1)
+                    : describeVst2(entryPt, path);
+    if (rc == 0)
+        dprintf(describeFd, "--cab-describe-end\n");
+    dlclose(lib);
     return rc;
 }
 
