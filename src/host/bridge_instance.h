@@ -19,6 +19,7 @@ struct BridgeInfo {
     int32_t numPrograms = 0;
     int32_t initialDelay = 0;
     int32_t format = BRIDGE_FORMAT_VST2; /* BridgeFormat, from OPEN's i6 */
+    uint32_t flags = 0;                  /* effect flags, OPEN's u0 (VST2 mode) */
     std::string name;
 };
 
@@ -42,6 +43,19 @@ struct NotePortInfo {
 struct MidiEvent {
     int32_t deltaFrames;
     uint8_t data[4];
+};
+
+/* Optional direct time-info fields for PROCESS (d3/d4/i8/i9), read by
+ * the guest's audioMasterGetTime. All defaults keep the v2 behavior
+ * exactly (i8 = 0): fixed 4/4, seconds-derived sample position. */
+struct TimeInfo {
+    double samplePos = 0.0;       /* d3, when samplePosDirect */
+    bool samplePosDirect = false; /* BRIDGE_TI_SAMPLEPOS_DIRECT */
+    double barStartBeats = 0.0;   /* d4, when barStartValid */
+    bool barStartValid = false;   /* BRIDGE_TI_BARS_VALID */
+    uint16_t tsigNum = 0;         /* i9 packs numerator | denominator << 16;
+                                     written only when both are non-zero */
+    uint16_t tsigDenom = 0;
 };
 
 /* One aarch64 plug-in (VST2 or CLAP) running in a qemu-user bridge
@@ -119,6 +133,12 @@ public:
      * before the marker is a launch race (retryable with fresh ports); a
      * death after it is a panic or crash mid-command (never retry). */
     bool guestReady() const;
+    /* True when the dead guest wrote the protocol-mismatch marker
+     * (i5 = BRIDGE_MISMATCH_MARKER, honoured only when the guest died
+     * before its ready marker). guestMagic receives the guest's own
+     * BRIDGE_MAGIC from i4. Never retry these -- the host and guest
+     * protocol generations differ and a restart of the DAW is needed. */
+    bool protocolMismatch(uint32_t* guestMagic = nullptr) const;
     bool open(const std::string& pluginPath, BridgeInfo& info);
     /* All returns false when the command failed or the bridge died. */
     bool setRateAndBlock(float sampleRate, int32_t maxBlockSize);
@@ -133,7 +153,7 @@ public:
     void process(const float* const* inputs, float* const* outputs, int32_t frames,
                  const MidiEvent* events, int32_t numEvents,
                  bool playing, double ppqPos, bool ppqValid, double tempo,
-                 double songSeconds);
+                 double songSeconds, const TimeInfo* ti = nullptr);
     /* CLAP guest mode: same transport fields, but the events are
      * BridgeClapEvent slots (note ids, double velocities, param ids and
      * cookies survive) instead of 4-byte MIDI messages. */
@@ -157,16 +177,49 @@ public:
                             float* parsedOut, std::string* displayOut);
     /* 0 = chunk retrieved, 1 = the plug-in has no chunk (parameter
      * fallback allowed), -1 = bridge failure or a chunk too large for
-     * the shared block (the save must fail, not fall back). */
-    int getState(std::vector<uint8_t>& out);
+     * the shared block (the save must fail, not fall back).
+     * chunkIndex: 0 = bank, 1 = program (VST2 effGetChunk semantics);
+     * written to i0 explicitly -- leaving it stale would select
+     * whatever a previous command left there. */
+    int getState(std::vector<uint8_t>& out, int32_t chunkIndex = 0);
     bool setState(const uint8_t* data, size_t size, int32_t chunkIndex = 0);
     std::string programName(int32_t index);
     bool setProgram(int32_t index);
     int32_t currentProgram();
     int32_t latency();
     int32_t tailSize();
+    /* Static identity queries for the VST2 wrapper. infoString
+     * selector: 0 = effect name, 1 = vendor, 2 = product.
+     * infoInt selector: 0 = vendor version, 1 = category, 2 = effect
+     * version, 3 = VST version. Both return false when the command
+     * failed or the bridge is dead, so a plug-in's own empty string
+     * or -1 answer stays distinguishable from a transport failure. */
+    bool infoString(int32_t selector, std::string& out);
+    bool infoInt(int32_t selector, int32_t& out);
+    /* effString2Parameter that SETS (no restore). nullQuery is the
+     * NULL-pointer support query, answered by the guest without
+     * calling the plug-in (forwarding NULL would crash plug-ins that
+     * dereference it). Returns the plug-in's raw return (1 for the
+     * support query); valueOut receives the value after the set. */
+    int32_t setParamText(int32_t index, const std::string& text,
+                         float* valueOut, bool nullQuery = false);
+    /* effSetProgramName (names the current program). Returns the
+     * plug-in's raw return; -1 when the command failed or the bridge
+     * is dead. */
+    int32_t setProgramName(const std::string& name);
     /* effString2Parameter via probeParamParse (atomic variant). */
     void close();
+
+    /* ---- guest -> host ring: automation values, edit gestures ----
+     * Entries published with command replies since the last call; the
+     * transport exchanges the guest's ringCount to 0 after every reply.
+     * indexAndKind: param index in the low 24 bits, BRIDGE_RING_* kind
+     * in the high 8 bits. Copies up to capacity entries into out and
+     * returns the count; entries beyond capacity stay pending for the
+     * next call. The transport's pending buffer is a fixed array (no
+     * allocation on the audio thread); when it overflows across
+     * replies the transport sets BRIDGE_REQ_PARAMS_RESCAN_VALUES. */
+    uint32_t takeRingEntries(BridgeRingEntry* out, uint32_t capacity);
 
     /* ---- CLAP guest mode (info.format == BRIDGE_FORMAT_CLAP) ---- */
     int32_t clapParamCount();

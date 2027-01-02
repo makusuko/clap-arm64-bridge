@@ -35,6 +35,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +67,79 @@ static Vst2MidiEvent midiEvents[BRIDGE_MAX_EVENTS];
 static Vst2Events vstEvents;
 static float* inPtrs[BRIDGE_MAX_CHANNELS];
 static float* outPtrs[BRIDGE_MAX_CHANNELS];
+
+/* VST2-mode guest -> host requests. Plug-in threads call
+ * audioMaster* outside any command, so bits accumulate in a private
+ * atomic word and ring entries in a private buffer (lock below); the
+ * command loop publishes both with the reply, preserving the
+ * bridge_main.c invariant (the shared words are written only by the
+ * command loop). The lock is never held while calling into the
+ * plug-in. */
+static volatile uint32_t vst2PendingReqs;
+static BridgeRingEntry vst2Ring[BRIDGE_RING_MAX];
+static uint32_t vst2RingCount;
+static pthread_mutex_t vst2RingLock = PTHREAD_MUTEX_INITIALIZER;
+/* Written by the command loop, read by plug-in threads in
+ * hostCallback: atomic accesses on both sides (a plain int would be a
+ * data race). suppressAutomate drops plug-in-initiated automation AND
+ * edit gestures during host-initiated set commands, so host actions
+ * do not echo back as phantom automation or orphan begin/end pairs.
+ * Only the command-loop thread is suppressed: host echoes are
+ * synchronous on that thread, while events from the plug-in's own
+ * threads are genuine and must not be dropped. Echoes a plug-in
+ * defers to its own threads leak through; that is inherent to a
+ * flag, not a lock. */
+static int suppressAutomate;
+static pthread_t cmdThread; /* the command-loop thread */
+
+static void suppressAutomateSet(int v)
+{
+    __atomic_store_n(&suppressAutomate, v, __ATOMIC_RELAXED);
+}
+
+static int suppressAutomateGet(void)
+{
+    return __atomic_load_n(&suppressAutomate, __ATOMIC_RELAXED)
+        && pthread_equal(pthread_self(), cmdThread);
+}
+
+/* Time-info fields of the current block (set by cmdProcess, read by
+ * fillTimeInfo from audioMasterGetTime). i8 == 0 keeps the v2
+ * behavior: fixed 4/4, seconds-derived sample position. */
+static uint32_t tiFlags;
+static double tiBarStart;
+static int32_t tiSigPacked;
+
+static void vst2Request(uint32_t bit)
+{
+    __atomic_fetch_or(&vst2PendingReqs, bit, __ATOMIC_RELAXED);
+}
+
+/* Append a ring entry and set its request bit, both under the ring
+ * lock: the command loop publishes bits and entries under the same
+ * lock, so an entry and its bit always land in the same reply.
+ * Consecutive automates of the same index coalesce (only the last
+ * value matters). Sets the rescan bit when the ring is full (the host
+ * re-reads live values and closes any open gestures on the overflow
+ * bit). */
+static void vst2RingPush(uint32_t index, uint32_t kind, float value, uint32_t bit)
+{
+    uint32_t tag = (index & 0x00ffffffu) | (kind << BRIDGE_RING_KIND_SHIFT);
+    pthread_mutex_lock(&vst2RingLock);
+    if (kind == BRIDGE_RING_AUTOMATE && vst2RingCount > 0 &&
+        vst2Ring[vst2RingCount - 1].indexAndKind == tag) {
+        vst2Ring[vst2RingCount - 1].value = value;
+    } else if (vst2RingCount < BRIDGE_RING_MAX) {
+        vst2Ring[vst2RingCount].indexAndKind = tag;
+        vst2Ring[vst2RingCount].value = value;
+        vst2RingCount++;
+    } else {
+        __atomic_fetch_or(&vst2PendingReqs, BRIDGE_REQ_PARAMS_RESCAN_VALUES,
+                          __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_or(&vst2PendingReqs, bit, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&vst2RingLock);
+}
 
 /* In --map mode the shared block can be device memory (an ivshmem BAR
  * mapped through sysfs): wide, unaligned or SIMD accesses fault there
@@ -134,6 +208,20 @@ static void fillTimeInfo(void)
     timeInfo.flags = (ppqValid ? VST2_TIME_PPQ_VALID : 0)
                    | VST2_TIME_TEMPO_VALID | VST2_TIME_TIMESIG_VALID
                    | (playing ? VST2_TIME_PLAYING : 0);
+    if (tiFlags & BRIDGE_TI_BARS_VALID) { /* d4 holds the bar start */
+        timeInfo.barStartPos = tiBarStart;
+        timeInfo.flags |= VST2_TIME_BARS_VALID;
+    }
+    if (tiFlags & BRIDGE_TI_TIMESIG_VALID) { /* i9 holds the signature */
+        int32_t num = tiSigPacked & 0xffff;
+        int32_t den = (tiSigPacked >> 16) & 0xffff;
+        /* A zero numerator or denominator is invalid; keep the 4/4
+         * default rather than handing it to the plug-in. */
+        if (num > 0 && den > 0) {
+            timeInfo.timeSigNumerator = num;
+            timeInfo.timeSigDenominator = den;
+        }
+    }
 }
 
 static intptr_t hostCallback(Vst2Effect* e, int32_t opcode, int32_t index, intptr_t value,
@@ -148,8 +236,35 @@ static intptr_t hostCallback(Vst2Effect* e, int32_t opcode, int32_t index, intpt
     case VST2_HOST_GET_BLOCK_SIZE: return blockSize;
     case VST2_HOST_GET_CURRENT_PROCESS_LEVEL: return 2; /* realtime */
     case VST2_HOST_GET_AUTOMATION_STATE: return 0; /* unsupported */
-    case VST2_HOST_UPDATE_DISPLAY: return 0;
-    case VST2_HOST_CAN_DO: return 0; /* "no" to everything, for now */
+    case VST2_HOST_UPDATE_DISPLAY:
+        vst2Request(BRIDGE_REQ_UPDATE_DISPLAY);
+        return 0;
+    case VST2_HOST_IO_CHANGED:
+        /* Plug-ins announce latency and io changes through this opcode. */
+        vst2Request(BRIDGE_REQ_IO_CHANGED | BRIDGE_REQ_LATENCY_CHANGED);
+        return 1;
+    case VST2_HOST_AUTOMATE:
+        if (suppressAutomateGet())
+            return 0; /* host-initiated set: no phantom automation echo */
+        if (!effect || index < 0 || index >= effect->numParams)
+            return 0; /* out of range: the ring mask would mis-map it */
+        vst2RingPush((uint32_t)index, BRIDGE_RING_AUTOMATE, opt, BRIDGE_REQ_AUTOMATE);
+        return 0;
+    case VST2_HOST_BEGIN_EDIT:
+        if (suppressAutomateGet())
+            return 0; /* host-initiated set: no orphan gestures */
+        if (effect && index >= 0 && index < effect->numParams)
+            vst2RingPush((uint32_t)index, BRIDGE_RING_BEGIN_EDIT, 0.0f,
+                         BRIDGE_REQ_BEGIN_EDIT);
+        return 0;
+    case VST2_HOST_END_EDIT:
+        if (suppressAutomateGet())
+            return 0;
+        if (effect && index >= 0 && index < effect->numParams)
+            vst2RingPush((uint32_t)index, BRIDGE_RING_END_EDIT, 0.0f,
+                         BRIDGE_REQ_END_EDIT);
+        return 0;
+    case VST2_HOST_CAN_DO: return 0; /* 0 = maybe (don't know): the honest answer for an emulated host */
     default: return 0;
     }
 }
@@ -192,7 +307,11 @@ static int cmdOpen(void)
         effect = NULL;
         return -1;
     }
+    /* Automation during open is meaningless (the host reads all
+     * parameter values right after init); suppress the echo. */
+    suppressAutomateSet(1);
     effect->dispatcher(effect, VST2_OP_OPEN, 0, 0, NULL, 0.0f);
+    suppressAutomateSet(0);
     /* The shared block carries BRIDGE_MAX_CHANNELS pointer slots per
      * direction; a plug-in declaring more would read past them in
      * processReplacing. Refuse instead of clamping (the clamps below
@@ -213,8 +332,11 @@ static int cmdOpen(void)
     sh->i4 = effect->numPrograms;
     sh->i5 = effect->initialDelay;
     sh->i6 = BRIDGE_FORMAT_VST2;
-    char name[64] = { 0 };
+    sh->u0 = (uint32_t)effect->flags; /* OPEN flags word (VST2 mode) */
+    char name[256] = { 0 };
     effect->dispatcher(effect, VST2_OP_GET_EFFECT_NAME, 0, 0, name, 0.0f);
+    name[sizeof name - 1] = 0; /* a plug-in writing a full buffer without a
+                                 * terminator must not overread the stack */
     sh_text_out(name);
     return 0;
 }
@@ -228,7 +350,10 @@ static int cmdProcess(void)
      * calling audioMasterGetTime from processEvents must see the current
      * block's values, not the previous one's. */
     playing = sh->i1;
-    /* i3 says d0 holds a real beats-timeline position; without it the
+    tiFlags = (uint32_t)sh->i8;
+    tiBarStart = sh->d4;
+    tiSigPacked = sh->i9;
+    /* i3: d0 holds a real beats-timeline position; without it the
      * per-block advance below extrapolates and the position stays
      * flagged invalid instead of being pinned to the host's zero. */
     if (sh->i3) {
@@ -236,11 +361,14 @@ static int cmdProcess(void)
         ppqValid = 1;
     }
     tempo = sh->d1;
-    /* Host song position in seconds when the i2 flag says it is valid
-     * (negative positions are valid: pre-roll, seeks before zero); the
-     * per-block advance at the end of cmdProcess covers hosts that send
-     * no position. */
-    if (sh->i2)
+    /* A direct sample position (d3) wins over the seconds-derived
+     * one; i8 == 0 keeps the v2 behavior exactly. i2 marks d2 (seconds)
+     * valid; negative positions are valid (pre-roll, seeks before
+     * zero), and the per-block advance at the end covers hosts that
+     * send no position. */
+    if (tiFlags & BRIDGE_TI_SAMPLEPOS_DIRECT)
+        samplePos = sh->d3;
+    else if (sh->i2)
         samplePos = sh->d2 * sampleRate;
     uint32_t n = sh->numEvents;
     if (n > BRIDGE_MAX_EVENTS)
@@ -296,16 +424,20 @@ static int cmdProcess(void)
 
 static int cmdParamText(int32_t opcode)
 {
-    char buf[128] = { 0 };
+    char buf[256] = { 0 };
     effect->dispatcher(effect, opcode, sh->i0, 0, buf, 0.0f);
+    buf[sizeof buf - 1] = 0; /* plug-ins may write a full buffer without
+                               * a terminator (JUCE writes 65 bytes) */
     sh_text_out(buf);
     return 0;
 }
 
 static int cmdGetState(void)
 {
+    /* i0 selects the chunk -- 0 = bank, 1 = program (VST2
+     * effGetChunk semantics). v2 hardcoded 0. */
     void* chunk = NULL;
-    intptr_t size = effect->dispatcher(effect, VST2_OP_GET_CHUNK, 0, 0, &chunk, 0.0f);
+    intptr_t size = effect->dispatcher(effect, VST2_OP_GET_CHUNK, sh->i0, 0, &chunk, 0.0f);
     if (size <= 0 || !chunk)
         return -1; /* no chunk: the host falls back to parameters */
     if (size > BRIDGE_MAX_DATA)
@@ -339,7 +471,9 @@ static int describePlugin(const char* path)
         if (entryPt) {
             Vst2Effect* e = entryPt(hostCallback);
             if (e && e->magic == VST2_MAGIC) {
-                char name[64] = { 0 }, product[64] = { 0 }, vendor[64] = { 0 };
+                /* 256-byte buffers with a forced NUL: JUCE plug-ins
+                 * write 65 bytes into 64-byte buffers. */
+                char name[256] = { 0 }, product[256] = { 0 }, vendor[256] = { 0 };
                 e->dispatcher(e, VST2_OP_OPEN, 0, 0, NULL, 0.0f);
                 e->dispatcher(e, VST2_OP_GET_EFFECT_NAME, 0, 0, name, 0.0f);
                 /* VST2 has no description field; the product string is
@@ -371,6 +505,7 @@ static int describePlugin(const char* path)
 
 int main(int argc, char** argv)
 {
+    cmdThread = pthread_self(); /* suppressAutomate applies to this thread only */
     if (argc < 2) {
         fprintf(stderr, "usage: bridge_aarch64 FD | --map PATH [WAKE_TTY] | --describe PLUGIN\n");
         return 2;
@@ -383,6 +518,7 @@ int main(int argc, char** argv)
         return describePlugin(argv[2]) ? 1 : 0;
     }
     size_t size = sizeof(BridgeShared);
+    int fd;
     if (!strcmp(argv[1], "--map")) {
         /* Polling transport: the shared block lives in a file the host
          * also maps (an ivshmem BAR via sysfs under qemu-system, the
@@ -393,13 +529,11 @@ int main(int argc, char** argv)
             fprintf(stderr, "usage: bridge_aarch64 --map PATH [WAKE_TTY]\n");
             return 2;
         }
-        int fd = open(argv[2], O_RDWR);
+        fd = open(argv[2], O_RDWR);
         if (fd < 0) {
             perror("bridge: open");
             return 1;
         }
-        sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
         poll_transport = 1;
         if (argc >= 4) {
             /* Serial wake: block on the tty instead of spinning. Raw
@@ -421,17 +555,39 @@ int main(int argc, char** argv)
             }
         }
     } else {
-        int fd = atoi(argv[1]);
-        sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        fd = atoi(argv[1]);
     }
+    /* Map page 0 first and check the magic before mapping the full
+     * block: a sysfs resource2 (the ivshmem BAR) refuses an mmap
+     * larger than the BAR with EINVAL, which would lose the mismatch
+     * marker exactly when the block outgrows the region (CAB3 ->
+     * CAB4). Only page-0 fields are touched on the mismatch path, so
+     * a newer guest never faults past an older, smaller host block. */
+    sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (sh == MAP_FAILED) {
         perror("bridge: mmap");
         return 1;
     }
     if (sh->magic != BRIDGE_MAGIC) {
-        fprintf(stderr, "bridge: bad magic in the shared block\n");
+        /* Protocol-mismatch marker: i4/i5 sit at fixed pre-text
+         * offsets (72/76) that never move across versions, so the
+         * marker reaches the host on every transport through shared
+         * memory alone (exit codes do not cross the VM transports).
+         * Aligned 32-bit scalar stores, safe on the device-memory BAR. */
+        fprintf(stderr, "bridge: protocol mismatch (guest %08x, block %08x); restart the host DAW\n",
+                BRIDGE_MAGIC, sh->magic);
+        sh->i4 = (int32_t)BRIDGE_MAGIC;
+        sh->i5 = (int32_t)BRIDGE_MISMATCH_MARKER;
         return 1;
     }
+    munmap(sh, 4096);
+    sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (sh == MAP_FAILED) {
+        perror("bridge: mmap");
+        return 1;
+    }
+    if (poll_transport)
+        close(fd);
     /* Publish that the magic check passed (spare word i7, written once):
      * the host limits its launch-race retry to guests that died before
      * this marker; a guest that died later panicked or crashed
@@ -482,6 +638,38 @@ int main(int argc, char** argv)
          * non-atomic RMW here is safe. Any future out-of-band harvester
          * would break this and must make the access atomic. */
         uint32_t reqs = clap_take_requests();
+        if (!clapMode) {
+            /* VST2 mode: plug-in threads accumulated bits and ring
+             * entries in the private word/buffer during the command.
+             * Publish both under the ring lock -- plug-in threads push
+             * entry + bit under the same lock, so the two always land
+             * in the same reply. The host exchanges ringCount to 0
+             * after reading (hostRequests pattern). */
+            pthread_mutex_lock(&vst2RingLock);
+            reqs |= __atomic_exchange_n(&vst2PendingReqs, 0, __ATOMIC_ACQ_REL);
+            uint32_t n = vst2RingCount;
+            vst2RingCount = 0;
+            if (n > BRIDGE_RING_MAX)
+                n = BRIDGE_RING_MAX;
+            if (poll_transport) {
+                if (n)
+                    shm_write(sh->ring, vst2Ring, n * sizeof(BridgeRingEntry));
+            } else if (n) {
+                memcpy((void*)sh->ring, vst2Ring, n * sizeof(BridgeRingEntry));
+            }
+            sh->ringCount = n;
+            pthread_mutex_unlock(&vst2RingLock);
+            /* Bits that need main-thread work on the host imply
+             * CALLBACK: VST2 plug-in threads raise them outside any
+             * command, and the front-end only performs main-thread
+             * work after a request_callback. AUTOMATE and the edit
+             * gestures travel in the ring (published as CLAP events
+             * on out_events) and need no main-thread work. */
+            if (reqs & (BRIDGE_REQ_IO_CHANGED | BRIDGE_REQ_LATENCY_CHANGED |
+                        BRIDGE_REQ_PARAMS_RESCAN_VALUES | BRIDGE_REQ_PARAMS_RESCAN_INFO |
+                        BRIDGE_REQ_PARAMS_CLEAR))
+                reqs |= BRIDGE_REQ_CALLBACK;
+        }
         if (reqs)
             sh->hostRequests |= reqs;
         if (cmd == BRIDGE_CMD_CLOSE && library) {
@@ -537,7 +725,12 @@ static int32_t vst2Command(uint32_t cmd)
         if (effect) { sh->f0 = effect->getParameter(effect, sh->i0); result = 0; }
         break;
     case BRIDGE_CMD_SET_PARAM:
-        if (effect) { effect->setParameter(effect, sh->i0, sh->f0); result = 0; }
+        if (effect) {
+            suppressAutomateSet(1);
+            effect->setParameter(effect, sh->i0, sh->f0);
+            suppressAutomateSet(0);
+            result = 0;
+        }
         break;
     case BRIDGE_CMD_PARAM_NAME:
         if (effect) result = cmdParamText(VST2_OP_GET_PARAM_NAME);
@@ -564,25 +757,46 @@ static int32_t vst2Command(uint32_t cmd)
                 shm_read(bounceData, sh->data, n);
                 chunk = bounceData;
             }
+            suppressAutomateSet(1);
             effect->dispatcher(effect, VST2_OP_SET_CHUNK, sh->i0,
                                n, (void*)chunk, 0.0f);
+            suppressAutomateSet(0);
             result = 0;
         }
         break;
     case BRIDGE_CMD_PROGRAM_NAME:
         if (effect) {
-            char buf[64] = { 0 };
-            intptr_t r = effect->dispatcher(effect, VST2_OP_GET_PROGRAM_NAME_INDEXED,
-                                            sh->i0, 0, buf, 0.0f);
-            if (r <= 0 || !buf[0])
-                snprintf(buf, sizeof buf, "Program %d", (int)sh->i0 + 1);
+            /* i0 = -1 asks for the CURRENT program name (op 5);
+             * i0 >= 0 the indexed query (op 29). The fallback applies
+             * only when the plug-in left the buffer empty -- op 5
+             * returns 0 because the method is void, so the old
+             * `r <= 0 || !buf[0]` check would have replaced every real
+             * name. */
+            char buf[256] = { 0 };
+            int32_t prog = sh->i0;
+            intptr_t r;
+            if (prog < 0) {
+                prog = (int32_t)effect->dispatcher(effect, VST2_OP_GET_PROGRAM,
+                                                   0, 0, NULL, 0.0f);
+                r = effect->dispatcher(effect, VST2_OP_GET_PROGRAM_NAME,
+                                       0, 0, buf, 0.0f);
+            } else {
+                r = effect->dispatcher(effect, VST2_OP_GET_PROGRAM_NAME_INDEXED,
+                                        prog, 0, buf, 0.0f);
+            }
+            (void)r;
+            buf[sizeof buf - 1] = 0;
+            if (!buf[0])
+                snprintf(buf, sizeof buf, "Program %d", prog + 1);
             sh_text_out(buf);
             result = 0;
         }
         break;
     case BRIDGE_CMD_SET_PROGRAM:
         if (effect) {
+            suppressAutomateSet(1);
             effect->dispatcher(effect, VST2_OP_SET_PROGRAM, 0, sh->i0, NULL, 0.0f);
+            suppressAutomateSet(0);
             result = 0;
         }
         break;
@@ -603,12 +817,15 @@ static int32_t vst2Command(uint32_t cmd)
              * restore -- all inside this one command, so no other
              * command (automation, processing) can interleave. */
             float old = effect->getParameter(effect, sh->i0);
+            suppressAutomateSet(1);
             effect->setParameter(effect, sh->i0, sh->f0);
             sh->f1 = effect->getParameter(effect, sh->i0);
-            char buf[128] = { 0 };
+            char buf[256] = { 0 };
             effect->dispatcher(effect, VST2_OP_GET_PARAM_DISPLAY, sh->i0, 0, buf, 0.0f);
+            buf[sizeof buf - 1] = 0;
             sh_text_out(buf);
             effect->setParameter(effect, sh->i0, old);
+            suppressAutomateSet(0);
             result = 0;
         }
         break;
@@ -618,13 +835,16 @@ static int32_t vst2Command(uint32_t cmd)
              * as a side effect; read value + display, then restore. */
             const char* input = sh_text_in();
             float old = effect->getParameter(effect, sh->i0);
+            suppressAutomateSet(1);
             intptr_t r = effect->dispatcher(effect, VST2_OP_STRING_TO_PARAMETER,
                                             sh->i0, 0, (void*)input, 0.0f);
             sh->f1 = effect->getParameter(effect, sh->i0);
-            char buf[128] = { 0 };
+            char buf[256] = { 0 };
             effect->dispatcher(effect, VST2_OP_GET_PARAM_DISPLAY, sh->i0, 0, buf, 0.0f);
+            buf[sizeof buf - 1] = 0;
             sh_text_out(buf);
             effect->setParameter(effect, sh->i0, old);
+            suppressAutomateSet(0);
             result = (int32_t)r;
         }
         break;
@@ -632,6 +852,85 @@ static int32_t vst2Command(uint32_t cmd)
         if (effect)
             result = (int32_t)effect->dispatcher(effect, VST2_OP_GET_TAIL_SIZE,
                                                  0, 0, NULL, 0.0f);
+        break;
+    case BRIDGE_CMD_INFO_STRING: {
+        /* Static identity strings for the VST2 wrapper. */
+        if (effect) {
+            static const int32_t ops[3] = {
+                VST2_OP_GET_EFFECT_NAME, VST2_OP_GET_VENDOR_STRING,
+                VST2_OP_GET_PRODUCT_STRING
+            };
+            int32_t sel = sh->i0;
+            if (sel < 0 || sel > 2) { result = -1; break; }
+            char buf[256] = { 0 };
+            effect->dispatcher(effect, ops[sel], 0, 0, buf, 0.0f);
+            buf[sizeof buf - 1] = 0;
+            sh_text_out(buf);
+            result = 0;
+        }
+        break;
+    }
+    case BRIDGE_CMD_INFO_INT:
+        /* Static identity integers for the VST2 wrapper. */
+        if (effect) {
+            switch (sh->i0) {
+            case 0:
+                result = (int32_t)effect->dispatcher(effect, VST2_OP_GET_VENDOR_VERSION,
+                                                     0, 0, NULL, 0.0f);
+                break;
+            case 1:
+                result = (int32_t)effect->dispatcher(effect, VST2_OP_GET_PLUG_CATEGORY,
+                                                     0, 0, NULL, 0.0f);
+                break;
+            case 2:
+                result = effect->version;
+                break;
+            case 3:
+                result = (int32_t)effect->dispatcher(effect, VST2_OP_GET_VST_VERSION,
+                                                     0, 0, NULL, 0.0f);
+                break;
+            default:
+                result = -1;
+                break;
+            }
+        }
+        break;
+    case BRIDGE_CMD_SET_PARAM_TEXT:
+        /* effString2Parameter SETS the parameter (no restore, unlike
+         * PROBE_PARSE). i1 = 1 is the NULL-pointer support query: answer
+         * support without setting. */
+        if (effect) {
+            if (sh->i1) {
+                /* NULL-pointer support query: answered here, without
+                 * calling the plug-in -- forwarding NULL crashes
+                 * plug-ins that dereference it (strtod(NULL)). The
+                 * query is a hint; the real verdict comes with the
+                 * actual string. */
+                sh->f0 = effect->getParameter(effect, sh->i0);
+                result = 1;
+            } else {
+                const char* input = sh_text_in();
+                suppressAutomateSet(1);
+                intptr_t r = effect->dispatcher(effect, VST2_OP_STRING_TO_PARAMETER,
+                                                sh->i0, 0, (void*)input, 0.0f);
+                suppressAutomateSet(0);
+                sh->f0 = effect->getParameter(effect, sh->i0);
+                result = (int32_t)r;
+            }
+        }
+        break;
+    case BRIDGE_CMD_SET_PROGRAM_NAME:
+        /* effSetProgramName (op 4) names the CURRENT program; the
+         * name is clamped to 24 bytes incl NUL because plug-ins copy it
+         * into 24-byte buffers. */
+        if (effect) {
+            char name[24] = { 0 };
+            snprintf(name, sizeof name, "%s", sh_text_in());
+            suppressAutomateSet(1);
+            result = (int32_t)effect->dispatcher(effect, VST2_OP_SET_PROGRAM_NAME,
+                                                 0, 0, name, 0.0f);
+            suppressAutomateSet(0);
+        }
         break;
     case BRIDGE_CMD_CLOSE:
         if (effect) {

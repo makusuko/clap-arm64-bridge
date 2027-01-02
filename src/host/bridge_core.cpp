@@ -835,6 +835,24 @@ BridgeInstance* openBridge(const Settings& s, BridgeInfo& info,
         }
         if (bridge->open(guestPath, info))
             return bridge;
+        /* A protocol-generation mismatch is never a launch race --
+         * the guest wrote the mismatch marker (fixed pre-text offsets)
+         * and exited. Retrying would boot the VM repeatedly for
+         * nothing; the DAW must be restarted after the runtime
+         * refresh. Honoured only on a pre-ready death. */
+        uint32_t guestMagic = 0;
+        if (bridge->protocolMismatch(&guestMagic)) {
+            if (!quiet) {
+                fprintf(stderr, "clap-arm64-bridge: bridge protocol mismatch (guest %08x, host %08x); "
+                        "restart the DAW after refreshing the runtime (cab-manager runtime)\n",
+                        guestMagic, (uint32_t)BRIDGE_MAGIC);
+                traceEvent("instance-init-fail", "protocol-mismatch");
+            }
+            delete bridge;
+            removeVmTemp(vmTempDir);
+            vmTempDir.clear();
+            return nullptr;
+        }
         /* A qemu chardev bind race with a concurrent launch kills the
          * guest at startup; retry with fresh wake ports (VM transports
          * only). Plug-in errors leave the guest alive and are not
@@ -842,11 +860,17 @@ BridgeInstance* openBridge(const Settings& s, BridgeInfo& info,
          * that passed its magic check (BRIDGE_GUEST_READY) and died
          * later panicked or crashed mid-command: retrying would mask
          * the real error. */
-        bool retry = !s.runtime.empty() && bridge->guestDied()
-                     && !bridge->guestReady() && attempt < 2;
+        bool diedBeforeReady = bridge->guestDied() && !bridge->guestReady();
+        bool retry = !s.runtime.empty() && diedBeforeReady && attempt < 2;
         if (!quiet) {
-            fprintf(stderr, "clap-arm64-bridge: failed to open %s through the bridge%s\n",
-                    guestPath.c_str(), retry ? " (retrying)" : "");
+            /* On the exhausted retry path a repeated pre-ready death
+             * can also mean the installed guest is a different
+             * protocol generation than the front-end (an old guest
+             * does not write the marker). */
+            const char* hint = !retry && diedBeforeReady
+                ? "; possible bridge/runtime version mismatch (run: cab-manager runtime)" : "";
+            fprintf(stderr, "clap-arm64-bridge: failed to open %s through the bridge%s%s\n",
+                    guestPath.c_str(), retry ? " (retrying)" : "", hint);
             traceEvent(retry ? "instance-init-retry" : "instance-init-fail",
                        std::string("open: guest ") +
                        (bridge->guestDied()

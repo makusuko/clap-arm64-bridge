@@ -51,17 +51,18 @@ build_local() {
     echo "== aarch64 side (runs under qemu-user) =="
     "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -Isrc/bridge -Ivendor/clap/include \
         -o build/aarch64/bridge_aarch64 \
-        src/bridge/bridge_main.c src/bridge/bridge_clap.c -ldl
+        src/bridge/bridge_main.c src/bridge/bridge_clap.c -ldl -lpthread
     "$AARCH64_CC" -O2 -Wall -Wextra -fPIC -shared -Iinclude -o build/aarch64/test_gain.so tests/test_plugin.c
     "$AARCH64_CC" -O2 -Wall -Wextra -fPIC -shared -Ivendor/clap/include \
         -o build/aarch64/test_gain.clap tests/clap_test_plugin.c
     "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -o build/aarch64/layout_dump tests/layout_dump.c
+    "$AARCH64_CC" -O2 -Wall -Wextra -Iinclude -o build/aarch64/fake_guest tests/fake_guest.c
     if command -v "$ARMV7_CC" >/dev/null; then
         echo "== armv7 side (runs under qemu-arm) =="
         mkdir -p build/armv7
         "$ARMV7_CC" -O2 -Wall -Wextra -Iinclude -Isrc/bridge -Ivendor/clap/include \
             -o build/armv7/bridge_armv7 \
-            src/bridge/bridge_main.c src/bridge/bridge_clap.c -ldl
+            src/bridge/bridge_main.c src/bridge/bridge_clap.c -ldl -lpthread
         "$ARMV7_CC" -O2 -Wall -Wextra -fPIC -shared -Iinclude -o build/armv7/test_gain.so tests/test_plugin.c
         "$ARMV7_CC" -O2 -Wall -Wextra -fPIC -shared -Ivendor/clap/include \
             -o build/armv7/test_gain.clap tests/clap_test_plugin.c
@@ -89,6 +90,8 @@ build_local() {
         -o build/x86_64/state_tool tests/state_tool.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
         -o build/x86_64/multi_instance_test tests/multi_instance_test.cpp -ldl
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Iinclude -Isrc/host \
+        -o build/x86_64/mismatch_test tests/mismatch_test.cpp src/host/bridge_instance.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Isrc/host \
         -o build/x86_64/sha256_test tests/sha256_test.cpp
     "$CC" -O2 -Wall -Wextra \
@@ -140,8 +143,38 @@ run_tests() {
     ./build/x86_64/test_host "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
         "$PWD/build/aarch64/test_gain.so" "$PWD/build/x86_64/test_gain.so" \
         "$PWD/build/poll-shm.bin"
+    echo "== bridge end-to-end test (polling transport, guest->host ring) =="
+    rm -f build/poll-shm.bin
+    CAB_TEST_AUTOMATE=1 ./build/x86_64/test_host "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/test_gain.so" "$PWD/build/x86_64/test_gain.so" \
+        "$PWD/build/poll-shm.bin"
+    echo "== bridge end-to-end test (guest->host ring) =="
+    CAB_TEST_AUTOMATE=1 ./build/x86_64/test_host "$QEMU" "$SYSROOT" \
+        "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/test_gain.so" "$PWD/build/x86_64/test_gain.so"
+    echo "== bridge end-to-end test (ring overflow -> rescan) =="
+    CAB_TEST_RING_FLOOD=1 ./build/x86_64/test_host "$QEMU" "$SYSROOT" \
+        "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/test_gain.so" "$PWD/build/x86_64/test_gain.so"
+    echo "== bridge end-to-end test (direct time-info fields) =="
+    CAB_TEST_TIMEINFO=1 ./build/x86_64/test_host "$QEMU" "$SYSROOT" \
+        "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/test_gain.so" "$PWD/build/x86_64/test_gain.so"
+    echo "== protocol mismatch marker (guest + host side) =="
+    ./build/x86_64/mismatch_test "$QEMU" "$SYSROOT" "$PWD/build/aarch64/bridge_aarch64" \
+        "$PWD/build/aarch64/fake_guest"
+    echo "== front-end protocol-mismatch handling =="
+    if CAB_BRIDGE="$PWD/build/aarch64/fake_guest" \
+        ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap \
+        > /dev/null 2>/tmp/cab-mismatch-fe.log; then
+        echo "FAIL: front-end opened a foreign-generation guest" >&2; exit 1
+    fi
+    grep -q "bridge protocol mismatch (guest 34414243, host 33414243)" /tmp/cab-mismatch-fe.log \
+        || { echo "FAIL: front-end mismatch message missing" >&2; cat /tmp/cab-mismatch-fe.log >&2; exit 1; }
     echo "== CLAP front-end test =="
     ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap
+    echo "== CLAP front-end test (plug-in automation -> out_events) =="
+    CAB_TEST_AUTOMATE=1 ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap
     echo "== state transfer round trip =="
     ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
     echo "== write confinement (Landlock sandbox) =="

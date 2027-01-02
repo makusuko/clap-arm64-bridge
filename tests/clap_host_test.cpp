@@ -42,8 +42,15 @@ struct EventList {
     }
 };
 
-static bool CLAP_ABI outTryPush(const clap_output_events*, const clap_event_header*)
+/* Records out_events pushed by the plug-in. try_push data is
+ * transient (the front-end pushes stack locals), so each event is
+ * copied during the call, as the CLAP spec requires of hosts. */
+static std::vector<std::vector<uint8_t>> g_outEvents;
+
+static bool CLAP_ABI outTryPush(const clap_output_events*, const clap_event_header* h)
 {
+    if (h && h->size >= sizeof(clap_event_header) && h->size <= 256)
+        g_outEvents.emplace_back((const uint8_t*)h, (const uint8_t*)h + h->size);
     return true;
 }
 
@@ -228,6 +235,32 @@ int main(int argc, char** argv)
     proc.out_events = &outEvents;
 
     check(plugin->process(plugin, &proc) == CLAP_PROCESS_CONTINUE, "process returns CONTINUE");
+
+    if (getenv("CAB_TEST_AUTOMATE")) {
+        /* The ring-armed test plug-in automated param 0 during
+         * process; the front-end must publish it as CLAP events on
+         * out_events (gesture begin, value, gesture end). */
+        bool sawBegin = false, sawValue = false, sawEnd = false;
+        for (auto& e : g_outEvents) {
+            const clap_event_header* h = (const clap_event_header*)e.data();
+            if (h->space_id != CLAP_CORE_EVENT_SPACE_ID)
+                continue;
+            if ((h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END) &&
+                h->size >= sizeof(clap_event_param_gesture)) {
+                const clap_event_param_gesture* g = (const clap_event_param_gesture*)e.data();
+                if (g->param_id != 0)
+                    continue;
+                if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN) sawBegin = true;
+                else sawEnd = true;
+            } else if (h->type == CLAP_EVENT_PARAM_VALUE && h->size >= sizeof(clap_event_param_value)) {
+                const clap_event_param_value* pv = (const clap_event_param_value*)e.data();
+                if (pv->param_id == 0 && std::fabs(pv->value - 0.5) < 1e-9)
+                    sawValue = true;
+            }
+        }
+        check(sawBegin && sawValue && sawEnd,
+              "plug-in automation is published as CLAP events on out_events");
+    }
 
     if (!smoke) {
         bool audioOk = true;

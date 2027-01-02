@@ -211,6 +211,152 @@ int main(int argc, char** argv)
     }
 #endif
 
+    /* ---- protocol v3 ---- */
+    check(info.flags == (uint32_t)VST2_FLAG_CAN_REPLACING, "OPEN flags word round trip");
+    std::string istr;
+    int32_t iint = 0;
+    check(bridge.infoString(0, istr) && istr == "CAB Test Gain", "INFO_STRING effect name");
+    check(bridge.infoString(1, istr) && istr == "clap-arm64-bridge", "INFO_STRING vendor");
+    check(bridge.infoString(2, istr) && istr == "Test Gain", "INFO_STRING product");
+    /* Distinct value per selector: swapped selectors must fail. */
+    check(bridge.infoInt(0, iint) && iint == 1234, "INFO_INT vendor version");
+    check(bridge.infoInt(1, iint) && iint == 1, "INFO_INT category");
+    check(bridge.infoInt(2, iint) && iint == 42, "INFO_INT effect version");
+    check(bridge.infoInt(3, iint) && iint == VST2_HOST_VERSION_2_4, "INFO_INT VST version");
+
+    /* Chunk index semantics: 0 = bank (4 bytes), 1 = program (8). */
+    std::vector<uint8_t> bank, prog;
+    check(bridge.getState(bank, 0) == 0 && bank.size() == 4, "GET_STATE bank chunk (i0=0)");
+    check(bridge.getState(prog, 1) == 0 && prog.size() == 8 &&
+          memcmp(prog.data() + 4, "PRG1", 4) == 0, "GET_STATE program chunk (i0=1)");
+    /* Stale-i0 regression: GET_PARAM with a non-zero index leaves
+     * i0 = 1; the next GET_STATE must still write i0 = 0 explicitly
+     * (a stale 1 would return the 8-byte program chunk). */
+    bridge.getParam(1);
+    std::vector<uint8_t> again;
+    check(bridge.getState(again) == 0 && again.size() == 4, "GET_STATE default index after GET_PARAM");
+
+    check(bridge.programName(0) == "Init", "PROGRAM_NAME indexed");
+    /* Op 5 returns 0 while writing a real name: the empty-buffer
+     * fallback must not replace it. */
+    check(bridge.programName(-1) == "Current", "PROGRAM_NAME current: real name kept (return 0)");
+    /* An indexed query the plug-in leaves empty gets the fallback. */
+    check(bridge.programName(5) == "Program 6", "PROGRAM_NAME indexed: empty-buffer fallback");
+
+    float parsedValue = 0.0f;
+    check(bridge.setParamText(0, "0.75", &parsedValue) == 1 &&
+          std::fabs(parsedValue - 0.75f) < 1e-6f &&
+          std::fabs(bridge.getParam(0) - 0.75f) < 1e-6f,
+          "SET_PARAM_TEXT sets the parameter");
+    /* The NULL-pointer support query is answered by the guest without
+     * calling the plug-in (forwarding NULL would crash it here:
+     * strtod(NULL)). */
+    check(bridge.setParamText(0, "", nullptr, true) == 1,
+          "SET_PARAM_TEXT NULL query answered guest-side");
+    /* Forwarding "" instead of answering would set the parameter to
+     * strtod("") = 0; the value must be untouched. */
+    check(std::fabs(bridge.getParam(0) - 0.75f) < 1e-6f,
+          "SET_PARAM_TEXT NULL query leaves the value untouched");
+    /* Raw return carried through; the name round-trips; the guest
+     * clamps to 24 bytes incl NUL before op 4. */
+    check(bridge.setProgramName("MyProg") == 1, "SET_PROGRAM_NAME raw return");
+    check(bridge.programName(-1) == "MyProg", "SET_PROGRAM_NAME round trip");
+    check(bridge.setProgramName("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == 1,
+          "SET_PROGRAM_NAME long name accepted");
+    check(bridge.programName(-1) == "ABCDEFGHIJKLMNOPQRSTUVW",
+          "SET_PROGRAM_NAME clamped to 23 chars + NUL");
+
+    if (getenv("CAB_TEST_AUTOMATE") || getenv("CAB_TEST_RING_FLOOD")) {
+        BridgeRingEntry ring[BRIDGE_RING_MAX];
+        /* The one process call above ran with the ring test armed.
+         * Every host-initiated set in between echoed automation from
+         * the plug-in, which the guest must have suppressed -- any
+         * leak shows up here as extra entries. */
+        uint32_t n = bridge.takeRingEntries(ring, BRIDGE_RING_MAX);
+        if (getenv("CAB_TEST_RING_FLOOD")) {
+            check(n == BRIDGE_RING_MAX, "ring flood: capped at BRIDGE_RING_MAX");
+            check((bridge.takeHostRequests() & BRIDGE_REQ_PARAMS_RESCAN_VALUES) != 0,
+                  "ring flood: overflow sets the values-rescan bit");
+        } else {
+            bool seq = n == 3;
+            if (seq) {
+                seq = (ring[0].indexAndKind >> BRIDGE_RING_KIND_SHIFT) == BRIDGE_RING_BEGIN_EDIT &&
+                      (ring[1].indexAndKind >> BRIDGE_RING_KIND_SHIFT) == BRIDGE_RING_AUTOMATE &&
+                      (ring[2].indexAndKind >> BRIDGE_RING_KIND_SHIFT) == BRIDGE_RING_END_EDIT;
+                for (uint32_t k = 0; k < n; k++)
+                    if ((ring[k].indexAndKind & 0x00ffffffu) != 0) seq = false;
+            }
+            check(seq, "ring: begin-edit + automate (coalesced) + end-edit in order");
+            check(n == 3 && std::fabs(ring[1].value - 0.5f) < 1e-6f,
+                  "ring: automate carries the value");
+        }
+        /* Explicit suppression checks: each host-initiated set must
+         * produce zero ring entries (the plug-in echoes automate --
+         * and begin/end gestures for setChunk -- from every one). */
+        bridge.setParam(0, 0.9f);
+        check(bridge.takeRingEntries(ring, BRIDGE_RING_MAX) == 0,
+              "suppressAutomate: setParam echoes nothing");
+        float pv = 0.0f;
+        bridge.setParamText(0, "0.3", &pv);
+        check(bridge.takeRingEntries(ring, BRIDGE_RING_MAX) == 0,
+              "suppressAutomate: setParamText echoes nothing");
+        bridge.setState(bank.data(), bank.size());
+        check(bridge.takeRingEntries(ring, BRIDGE_RING_MAX) == 0,
+              "suppressAutomate: setState echoes nothing (incl. gestures)");
+        bridge.setProgram(0);
+        check(bridge.takeRingEntries(ring, BRIDGE_RING_MAX) == 0,
+              "suppressAutomate: setProgram echoes nothing");
+        /* Plug-in-initiated automation still flows afterwards. */
+        bridge.process(inputs, outputs, frames, &ev, 1, true, 16.0, true, 120.0, 8.0);
+        n = bridge.takeRingEntries(ring, BRIDGE_RING_MAX);
+        check(getenv("CAB_TEST_RING_FLOOD") ? n == BRIDGE_RING_MAX : n == 3,
+              "ring: plug-in-initiated automation flows after suppressed sets");
+        /* Host-side overflow: pending entries across replies fill the
+         * fixed buffer; the transport drops the excess and sets the
+         * rescan bit. With 3 entries per reply the guest never
+         * overflows, so the bit can only come from the host branch
+         * (the flood run cannot attribute the bit either way). */
+        if (!getenv("CAB_TEST_RING_FLOOD")) {
+            bridge.takeRingEntries(ring, BRIDGE_RING_MAX); /* drain */
+            bridge.takeHostRequests();
+            for (int i = 0; i < 22; i++)
+                bridge.process(inputs, outputs, frames, &ev, 1, true, 16.0, true, 120.0, 8.0);
+            n = bridge.takeRingEntries(ring, BRIDGE_RING_MAX);
+            check(n == BRIDGE_RING_MAX, "ring: host-side overflow caps pending at BRIDGE_RING_MAX");
+            check((bridge.takeHostRequests() & BRIDGE_REQ_PARAMS_RESCAN_VALUES) != 0,
+                  "ring: host-side overflow sets the values-rescan bit");
+        }
+    }
+
+    if (getenv("CAB_TEST_TIMEINFO")) {
+        /* Direct time-info fields must reach the plug-in's
+         * audioMasterGetTime (the display text reports them). */
+        cab::TimeInfo ti;
+        ti.samplePos = 12345.0;
+        ti.samplePosDirect = true;
+        ti.barStartBeats = 16.0;
+        ti.barStartValid = true;
+        ti.tsigNum = 3;
+        ti.tsigDenom = 4;
+        bridge.process(inputs, outputs, frames, &ev, 1, true, 16.0, true, 120.0, 8.0, &ti);
+        std::string disp = bridge.paramText(0, 2);
+        check(disp.find("pos=12345.0") != std::string::npos,
+              "TIMEINFO: direct sample position reaches the plug-in");
+        check(disp.find("bar=16.0") != std::string::npos,
+              "TIMEINFO: bar start reaches the plug-in");
+        check(disp.find("tsig=3/4") != std::string::npos,
+              "TIMEINFO: time signature reaches the plug-in");
+        /* Without the fields the v2 behavior applies: seconds-derived
+         * position (8 s at 48 kHz), fixed 4/4, no bar start. */
+        bridge.process(inputs, outputs, frames, &ev, 1, true, 16.0, true, 120.0, 8.0);
+        disp = bridge.paramText(0, 2);
+        check(disp.find("pos=384000.0") != std::string::npos,
+              "TIMEINFO: without the fields the position is seconds-derived");
+        check(disp.find("bar=0.0") != std::string::npos &&
+              disp.find("tsig=4/4") != std::string::npos,
+              "TIMEINFO: without the fields 4/4 and no bar start apply");
+    }
+
     bridge.setMains(false);
     bridge.close();
 

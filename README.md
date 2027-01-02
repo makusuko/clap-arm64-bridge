@@ -45,6 +45,18 @@ so the kernel keys the shared futexes on the file page and a wake on one side
 reaches the other, across the emulation boundary. The front-end picks the
 arch from the plug-in's ELF header (config key `arch` overrides).
 
+The command protocol is at v3 (magic `CAB3`): fixed-width fields only,
+layout-diffed across x86_64/aarch64/armv7/MinGW. v3 added the commands and
+fields the native VST2 wrapper needs (static identity queries, bank/program
+chunk selection, direct sample position and time signature, a guest-to-host
+automation ring) and grew the state area to 2 MiB. Plug-in-initiated
+automation reaches the host as CLAP parameter/gesture events on `out_events`
+(the ring carries the exact index/value pairs; no per-parameter rescan
+storms). A version mismatch is signaled through fixed header words (the
+guest checks the magic on a one-page mapping, writes its magic and a marker
+into i4/i5, and exits before mapping the full block) so the host can tell it
+apart from a launch race and ask for a DAW restart instead of retrying.
+
 **Second transport (system VM, the Windows path).** Where qemu-user does not
 exist (Windows), the same protocol runs inside `qemu-system-aarch64`: a minimal
 aarch64 Linux guest boots the same `bridge_aarch64` binary, and the shared

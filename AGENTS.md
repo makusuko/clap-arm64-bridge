@@ -105,10 +105,57 @@ shared memory between them. See README.md for the architecture.
   on x86_64, aarch64, armv7 **and Windows (MinGW)**; `build.sh` verifies this by
   diffing `tests/layout_dump.c` output across architectures (the MinGW dump
   runs under Wine in `./build.sh windows`). Only fixed-width fields in that
-  struct, ever. Protocol is at v2 (magic 'CAB2'): bump the magic whenever
+  struct, ever. Protocol is at v3 (magic 'CAB3'): bump the magic whenever
   the struct or command semantics change, so mixed-version host/guest pairs
-  fail cleanly on the magic check instead of corrupting the block.
-- **CLAP guest mode** (protocol v2): the guest detects the plug-in format by
+  fail cleanly on the magic check instead of corrupting the block. Fields
+  before `text` keep their v1 offsets forever (the mismatch marker lives
+  there: on a bad magic the guest writes its own magic into i4 and 'BADM'
+  into i5, fixed offsets 72/76, and exits; the host honors it only on a
+  pre-ready death and never retries). Fields after `data` move when the
+  state area grows; the magic bump covers that.
+- **Protocol v3 (VST2-wrapper support)**: BRIDGE_MAX_DATA 2 MiB
+  (survey: catalog max 276 KiB; sized so sizeof stays under 4 MiB -- the
+  cab_shm carve-out is one alloc_pages_exact and order 10 is the maximum
+  on the pinned kernel). GET_STATE/SET_STATE honor i0 (0 = bank, 1 =
+  program, VST2 effGetChunk semantics; the host writes i0 explicitly).
+  OPEN's u0 carries the effect flags (VST2 mode). New commands:
+  INFO_STRING/INFO_INT (static identity), SET_PARAM_TEXT (effString2-
+  Parameter that SETS; i1 = NULL-query, answered by the guest without
+  calling the plug-in -- forwarding NULL crashes plug-ins that
+  dereference it), SET_PROGRAM_NAME (raw return carried; name clamped
+  to 24 bytes incl NUL guest-side). PROGRAM_NAME i0 = -1 asks for the
+  current program name; the empty-buffer fallback applies only when the
+  plug-in wrote nothing (op 5 returns 0 while writing a real name).
+  PROCESS gains d3 (direct sample position, BRIDGE_TI_SAMPLEPOS_DIRECT),
+  d4 (bar start), i8 (BRIDGE_TI_* flags; 0 = v2 behavior), i9 (packed
+  time signature; a zero numerator/denominator is ignored). The host
+  writes them through BridgeInstance::TimeInfo (process' last
+  argument); the CLAP front-end fills bar start and time signature
+  from the CLAP transport. New
+  hostRequest bits: AUTOMATE, IO_CHANGED, UPDATE_DISPLAY, BEGIN_EDIT,
+  END_EDIT; automation values and edit gestures ride the guest->host
+  ring (ring[64] + ringCount, kind bits in the high 8 bits of
+  indexAndKind; the host exchanges ringCount to 0 after each reply).
+  Ring rules: entry + request bit are pushed and published under one
+  lock (they always land in the same reply); consecutive automates of
+  the same index coalesce; suppressAutomate (atomic flag, command-loop
+  thread only) covers automation AND gestures during host-initiated
+  sets and OPEN, so host actions never echo back as phantom automation
+  or orphan gestures; the host harvests into a fixed array (no
+  audio-thread allocation) and takeRingEntries(out, cap) copies out.
+  The CLAP front-end publishes ring entries as CLAP_PARAM_VALUE /
+  PARAM_GESTURE events on out_events (tracking open gestures and
+  closing them when an overflow rescan arrives) -- AUTOMATE is NOT a
+  rescan trigger (a rescan would cost one bridge command per parameter
+  on the main thread); IO_CHANGED with an unchanged latency does
+  nothing, with a changed latency while active maps to request_restart
+  (CLAP allows latency changes only while being activated). Bits
+  needing main-thread work imply CALLBACK guest-side. The mismatch
+  marker is written after a page-0 magic check, before the full-block
+  mmap (a sysfs ivshmem BAR refuses an oversized mmap with EINVAL).
+  Guest string buffers are >= 256 bytes
+  with a forced NUL (JUCE plug-ins write 65 bytes into 64-byte buffers).
+- **CLAP guest mode** (protocol v2, unchanged in v3): the guest detects the plug-in format by
   entry symbol (`clap_entry` vs `VSTPluginMain`, CLAP wins when both) and
   reports it in OPEN's i6 (`BridgeFormat`). CLAP mode adds commands
   (CLAP_PARAM_*, ACTIVATE/DEACTIVATE/START/STOP_PROCESS, RESET,

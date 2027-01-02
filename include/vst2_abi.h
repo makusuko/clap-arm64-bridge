@@ -65,6 +65,9 @@ enum {
     VST2_OP_GET_CHUNK = 23, VST2_OP_SET_CHUNK = 24, VST2_OP_PROCESS_EVENTS = 25,
     VST2_OP_STRING_TO_PARAMETER = 27,
     VST2_OP_GET_PROGRAM_NAME_INDEXED = 29,
+    VST2_OP_GET_PLUG_CATEGORY = 35, /* INFO_INT selector 1; value cross-checked
+                                      * against vst-rs (GetCategory) and vst2-sys
+                                      * (GET_PLUG_CATEGORY), both permissive */
     VST2_OP_GET_EFFECT_NAME = 45, VST2_OP_GET_VENDOR_STRING = 47, VST2_OP_GET_PRODUCT_STRING = 48,
     VST2_OP_GET_VENDOR_VERSION = 49, VST2_OP_VENDOR_SPECIFIC = 50, VST2_OP_CAN_DO = 51,
     VST2_OP_GET_TAIL_SIZE = 52, VST2_OP_GET_VST_VERSION = 58,

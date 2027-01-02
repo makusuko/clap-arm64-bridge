@@ -205,10 +205,16 @@ static int run_ram_backed(void)
 
     /* The host maps the same bytes inside its guest-RAM backing file
      * and publishes the magic; wait for it (acquire: the whole block
-     * is memset before the magic store becomes visible). */
+     * is memset before the magic store becomes visible). Wait for
+     * ANY non-zero magic, then run the bridge anyway -- on a version
+     * mismatch bridge_main.c writes the i4/i5 mismatch marker and
+     * exits, and init must not return 127 without running it or the
+     * host never sees the marker (a foreign non-zero magic is final:
+     * the host memsets, then release-stores its own). 0 means "not
+     * yet published, keep waiting". */
     int ready = 0;
     for (int i = 0; i < 1200 && !ready; i++) { /* 120 s at 100 ms */
-        ready = __atomic_load_n((uint32_t *)map, __ATOMIC_ACQUIRE) == BRIDGE_MAGIC;
+        ready = __atomic_load_n((uint32_t *)map, __ATOMIC_ACQUIRE) != 0;
         if (!ready)
             usleep(100000);
     }
@@ -216,7 +222,7 @@ static int run_ram_backed(void)
         printf("init: FATAL: host never published the bridge magic\n");
         return 127;
     }
-    printf("init: host published the bridge magic\n");
+    printf("init: host published magic %08x\n", __atomic_load_n((uint32_t *)map, __ATOMIC_ACQUIRE));
     return run_bridge("/dev/cab_shm");
 }
 

@@ -173,6 +173,10 @@ struct Plugin {
     bool processing = false;
     const clap_host* host = nullptr;
     bool rescanPending = false;
+    /* VST2 mode: parameters with an open edit gesture (begin/edit
+     * without end), so a ring overflow can close them. Sized at init,
+     * then only read/written on the audio thread. */
+    std::vector<bool> openGestures;
     /* Notes we emitted note-ons for: wildcard note-off expansion (CLAP
      * -1 channel/key/note_id) and reset(). Bounded; oldest dropped. */
     struct ActiveNote { int channel, key, noteId; };
@@ -209,20 +213,24 @@ static bool refreshClapParams(Plugin* self)
 }
 
 /* Request bits that are main-thread work; the audio thread queues
- * them, pluginOnMainThread performs them. */
+ * them, pluginOnMainThread performs them. VST2-mode guests can
+ * raise IO_CHANGED (latency/io) and the rescan bits (ring overflow).
+ * AUTOMATE and the edit gestures are NOT main-thread work here: they
+ * travel in the ring and are published as CLAP events on out_events
+ * in pluginProcess. */
 static const uint32_t MAIN_THREAD_REQ_BITS =
     BRIDGE_REQ_PARAMS_RESCAN_VALUES | BRIDGE_REQ_PARAMS_RESCAN_INFO |
-    BRIDGE_REQ_PARAMS_CLEAR | BRIDGE_REQ_LATENCY_CHANGED;
+    BRIDGE_REQ_PARAMS_CLEAR | BRIDGE_REQ_LATENCY_CHANGED |
+    BRIDGE_REQ_IO_CHANGED;
 
 /* After a process call (audio thread): perform the thread-safe host
  * requests directly (CLAP marks request_callback/restart/process
- * [thread-safe]) and queue the rest for the main thread. */
-static void drainAudioThreadRequests(Plugin* self)
+ * [thread-safe]) and queue the rest for the main thread. reqs are the
+ * harvested request bits (the caller may have harvested them together
+ * with ring entries). */
+static void drainAudioThreadRequests(Plugin* self, uint32_t reqs)
 {
-    if (!self->bridge)
-        return;
-    uint32_t reqs = self->bridge->takeHostRequests();
-    if (!reqs)
+    if (!self->bridge || !reqs)
         return;
     /* Queue the main-thread bits BEFORE calling request_callback: the
      * host may run on_main_thread reentrantly or concurrently, and the
@@ -230,12 +238,98 @@ static void drainAudioThreadRequests(Plugin* self)
     self->pendingMainRequests.fetch_or(reqs & MAIN_THREAD_REQ_BITS,
                                        std::memory_order_relaxed);
     if (self->host) {
-        if (reqs & BRIDGE_REQ_CALLBACK)
+        /* Any queued main-thread work needs a host callback to run
+         * it: VST2-mode guests raise their bits from plug-in threads
+         * outside any command, so the bits alone must trigger the
+         * callback (the guest implies CALLBACK only for the bits it
+         * publishes itself). UPDATE_DISPLAY maps to request_callback
+         * (thread-safe per CLAP). */
+        if (reqs & (BRIDGE_REQ_CALLBACK | BRIDGE_REQ_UPDATE_DISPLAY | MAIN_THREAD_REQ_BITS))
             self->host->request_callback(self->host);
         if (reqs & BRIDGE_REQ_RESTART)
             self->host->request_restart(self->host);
         if (reqs & BRIDGE_REQ_PROCESS)
             self->host->request_process(self->host);
+    }
+}
+
+static void drainAudioThreadRequests(Plugin* self)
+{
+    if (!self->bridge)
+        return;
+    drainAudioThreadRequests(self, self->bridge->takeHostRequests());
+}
+
+/* Publish harvested ring entries as CLAP events on out (VST2 mode:
+ * param id == index). reqs are the request bits harvested with the
+ * same replies: a values-rescan bit means the ring overflowed and
+ * entries were dropped, so every open gesture is closed to keep the
+ * host's automation recording from latching. Gesture tracking runs
+ * even when out is null, so the state stays consistent. */
+static void publishRingEvents(Plugin* self, const clap_output_events* out, uint32_t reqs)
+{
+    BridgeRingEntry ring[BRIDGE_RING_MAX];
+    uint32_t n = self->bridge->takeRingEntries(ring, BRIDGE_RING_MAX);
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t kind = ring[k].indexAndKind >> BRIDGE_RING_KIND_SHIFT;
+        uint32_t idx = ring[k].indexAndKind & 0x00ffffffu;
+        if (idx >= self->params.size())
+            continue;
+        if (kind == BRIDGE_RING_AUTOMATE) {
+            if (!out)
+                continue;
+            clap_event_param_value ev;
+            memset(&ev, 0, sizeof ev);
+            ev.header.size = sizeof ev;
+            ev.header.time = 0; /* VST2 automation carries no sample position */
+            ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            ev.header.type = CLAP_EVENT_PARAM_VALUE;
+            /* flags 0: recordable, not a live user gesture --
+             * audioMasterAutomate is the plug-in reporting its own
+             * value change, which VST2 hosts record as automation. */
+            ev.header.flags = 0;
+            ev.param_id = idx;
+            ev.cookie = nullptr;
+            ev.note_id = -1;
+            ev.port_index = -1;
+            ev.channel = -1;
+            ev.key = -1;
+            ev.value = ring[k].value;
+            out->try_push(out, &ev.header);
+        } else if (kind == BRIDGE_RING_BEGIN_EDIT || kind == BRIDGE_RING_END_EDIT) {
+            if (idx < self->openGestures.size())
+                self->openGestures[idx] = kind == BRIDGE_RING_BEGIN_EDIT;
+            if (!out)
+                continue;
+            clap_event_param_gesture ev;
+            memset(&ev, 0, sizeof ev);
+            ev.header.size = sizeof ev;
+            ev.header.time = 0;
+            ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            ev.header.type = kind == BRIDGE_RING_BEGIN_EDIT
+                ? CLAP_EVENT_PARAM_GESTURE_BEGIN : CLAP_EVENT_PARAM_GESTURE_END;
+            ev.param_id = idx;
+            out->try_push(out, &ev.header);
+        }
+    }
+    if (reqs & BRIDGE_REQ_PARAMS_RESCAN_VALUES) {
+        /* Overflow dropped entries (possibly an END); close every
+         * open gesture so the host does not stay latched. */
+        for (size_t i = 0; i < self->openGestures.size(); i++) {
+            if (!self->openGestures[i])
+                continue;
+            self->openGestures[i] = false;
+            if (!out)
+                continue;
+            clap_event_param_gesture ev;
+            memset(&ev, 0, sizeof ev);
+            ev.header.size = sizeof ev;
+            ev.header.time = 0;
+            ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            ev.header.type = CLAP_EVENT_PARAM_GESTURE_END;
+            ev.param_id = (clap_id)i;
+            out->try_push(out, &ev.header);
+        }
     }
 }
 
@@ -257,7 +351,17 @@ static void drainMainThreadRequests(Plugin* self)
             self->host->request_restart(self->host);
         if (reqs & BRIDGE_REQ_PROCESS)
             self->host->request_process(self->host);
+        /* UPDATE_DISPLAY is thread-safe host work (request_
+         * callback); BEGIN/END_EDIT travel in the ring and are
+         * published as gesture events in pluginProcess. */
+        if (reqs & BRIDGE_REQ_UPDATE_DISPLAY)
+            self->host->request_callback(self->host);
     }
+    /* AUTOMATE is deliberately NOT a rescan trigger here -- the
+     * ring carries the exact (index, value) pairs and pluginProcess
+     * publishes them as CLAP_PARAM_VALUE events on out_events. A
+     * rescan would cost one bridge command per parameter on the main
+     * thread, competing with audio under emulation. */
     bool rescanValues = (reqs & (BRIDGE_REQ_PARAMS_RESCAN_VALUES | BRIDGE_REQ_PARAMS_CLEAR)) != 0;
     bool rescanInfo = (reqs & BRIDGE_REQ_PARAMS_RESCAN_INFO) != 0;
     if (rescanInfo && self->clapMode && self->bridge &&
@@ -274,15 +378,28 @@ static void drainMainThreadRequests(Plugin* self)
         if (hp && hp->rescan)
             hp->rescan(self->host, flags);
     }
-    if ((reqs & BRIDGE_REQ_LATENCY_CHANGED) && self->bridge) {
+    /* IO_CHANGED announces latency/io changes from VST2-mode guests;
+     * handle it like LATENCY_CHANGED. CLAP requires the latency to
+     * stay constant while active: an unchanged latency needs no
+     * action (plug-ins call ioChanged on every resume), a changed one
+     * while active restarts the plug-in (activate re-reads the
+     * latency), and only while inactive may the value be updated and
+     * latency.changed be called. */
+    if ((reqs & (BRIDGE_REQ_LATENCY_CHANGED | BRIDGE_REQ_IO_CHANGED)) && self->bridge) {
         int32_t latency = self->bridge->latency();
-        if (latency >= 0)
-            self->info.initialDelay = latency;
-        if (self->host) {
-            const clap_host_latency* hl =
-                (const clap_host_latency*)self->host->get_extension(self->host, CLAP_EXT_LATENCY);
-            if (hl && hl->changed)
-                hl->changed(self->host);
+        if (latency >= 0 && latency != self->info.initialDelay) {
+            if (self->activated) {
+                if (self->host)
+                    self->host->request_restart(self->host);
+            } else {
+                self->info.initialDelay = latency;
+                if (self->host) {
+                    const clap_host_latency* hl =
+                        (const clap_host_latency*)self->host->get_extension(self->host, CLAP_EXT_LATENCY);
+                    if (hl && hl->changed)
+                        hl->changed(self->host);
+                }
+            }
         }
     }
 }
@@ -342,6 +459,7 @@ bool CLAP_ABI pluginInit(const clap_plugin* plugin)
         self->params.resize((size_t)self->info.numParams);
         self->textMaps.resize((size_t)self->info.numParams);
         self->textMapsRefined.resize((size_t)self->info.numParams, false);
+        self->openGestures.assign((size_t)self->info.numParams, false);
         for (size_t i = 0; i < self->params.size(); i++) {
             self->params[i].name = self->bridge->paramText((int32_t)i, 0);
             self->params[i].defaultValue = self->bridge->getParam((int32_t)i);
@@ -399,6 +517,13 @@ bool CLAP_ABI pluginActivate(const clap_plugin* plugin, double sampleRate,
             return false;
         }
     }
+    /* Plug-in code ran above (rate/mains); perform any requests it
+     * raised while still being-activated (a latency change is legal
+     * here and notifies the host; request_restart only once active).
+     * The read afterwards also catches latency changes the plug-in
+     * made without announcing them (JUCE updates initialDelay during
+     * resume). */
+    drainMainThreadRequests(self);
     int32_t latency = self->bridge->latency();
     if (latency >= 0)
         self->info.initialDelay = latency;
@@ -451,9 +576,13 @@ void CLAP_ABI pluginReset(const clap_plugin* plugin)
 {
     Plugin* self = Plugin::self(plugin);
     if (self->clapMode) {
-        /* CLAP reset goes straight to the guest plug-in. */
-        if (self->activated && self->bridge && self->bridge->isOpen())
+        /* CLAP reset goes straight to the guest plug-in. reset is
+         * [audio-thread]: queue any requests it raised for the main
+         * thread instead of performing them here. */
+        if (self->activated && self->bridge && self->bridge->isOpen()) {
             self->bridge->reset();
+            drainAudioThreadRequests(self);
+        }
         return;
     }
     /* CLAP reset: clear processing state, kill voices, keep parameters.
@@ -471,6 +600,9 @@ void CLAP_ABI pluginReset(const clap_plugin* plugin)
     /* Note-offs + all-notes-off go out with the next process call
      * (events only travel with process). */
     self->resetPending = true;
+    /* The suspend/resume cycle above ran plug-in code on this (audio)
+     * thread; queue any requests it raised for the main thread. */
+    drainAudioThreadRequests(self);
 }
 
 /* Records (or forgets) a note we emitted, for wildcard note-off
@@ -521,19 +653,34 @@ clap_process_status CLAP_ABI pluginProcess(const clap_plugin* plugin, const clap
     bool playing = false, beatsValid = false;
     double ppq = 0.0, tempo = 120.0;
     double seconds = std::numeric_limits<double>::quiet_NaN(); /* no timeline */
+    /* Direct time-info fields for VST2 guests (the guest reads them
+     * via audioMasterGetTime): bar start and time signature from the
+     * CLAP transport. */
+    cab::TimeInfo ti;
+    const cab::TimeInfo* tiPtr = nullptr;
     if (process->transport) {
-        playing = (process->transport->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
-        if (process->transport->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) {
+        const clap_event_transport* tr = process->transport;
+        playing = (tr->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
+        if (tr->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) {
             /* clap_beattime is fixed-point: CLAP_BEATTIME_FACTOR per beat. */
-            ppq = (double)process->transport->song_pos_beats / (double)CLAP_BEATTIME_FACTOR;
+            ppq = (double)tr->song_pos_beats / (double)CLAP_BEATTIME_FACTOR;
             beatsValid = true;
+            /* bar_start rides the same beats timeline (CLAP has no
+             * separate validity flag for it). */
+            ti.barStartBeats = (double)tr->bar_start / (double)CLAP_BEATTIME_FACTOR;
+            ti.barStartValid = true;
         }
-        if (process->transport->flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
+        if (tr->flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
             /* clap_sectime is fixed-point: CLAP_SECTIME_FACTOR per second.
              * Negative positions (pre-roll, seeks before zero) are valid. */
-            seconds = (double)process->transport->song_pos_seconds / (double)CLAP_SECTIME_FACTOR;
-        if (process->transport->flags & CLAP_TRANSPORT_HAS_TEMPO)
-            tempo = process->transport->tempo;
+            seconds = (double)tr->song_pos_seconds / (double)CLAP_SECTIME_FACTOR;
+        if (tr->flags & CLAP_TRANSPORT_HAS_TEMPO)
+            tempo = tr->tempo;
+        if (tr->flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) {
+            ti.tsigNum = tr->tsig_num;
+            ti.tsigDenom = tr->tsig_denom;
+        }
+        tiPtr = &ti;
     }
 
     if (self->clapMode) {
@@ -721,7 +868,14 @@ clap_process_status CLAP_ABI pluginProcess(const clap_plugin* plugin, const clap
     }
 
     self->bridge->process(inPtrs, outPtrs, (int32_t)frames, midi, nm, playing, ppq, beatsValid,
-                          tempo, seconds);
+                          tempo, seconds, tiPtr);
+    /* Plug-in-initiated automation arrived as ring entries with the
+     * process reply; publish it as CLAP events on out_events. */
+    {
+        uint32_t reqs = self->bridge->takeHostRequests();
+        publishRingEvents(self, process->out_events, reqs);
+        drainAudioThreadRequests(self, reqs);
+    }
     /* Check after the call: the process command itself may have killed the
      * bridge (timeout); process() zeroes the outputs in that case. */
     return self->bridge->isOpen() ? CLAP_PROCESS_CONTINUE : CLAP_PROCESS_ERROR;
@@ -921,7 +1075,6 @@ void CLAP_ABI paramsFlush(const clap_plugin* plugin, const clap_input_events* in
                           const clap_output_events* out)
 {
     Plugin* self = Plugin::self(plugin);
-    (void)out;
     if (!in || !self->bridge)
         return;
     uint32_t n = in->size(in);
@@ -936,8 +1089,15 @@ void CLAP_ABI paramsFlush(const clap_plugin* plugin, const clap_input_events* in
                 self->bridge->setParam((int32_t)pv->param_id, (float)pv->value);
         }
     }
-    if (self->clapMode)
+    if (self->clapMode) {
         drainAudioThreadRequests(self);
+    } else {
+        /* The set commands above ran plug-in code; publish any ring
+         * entries they raised and queue the request bits. */
+        uint32_t reqs = self->bridge->takeHostRequests();
+        publishRingEvents(self, out, reqs);
+        drainAudioThreadRequests(self, reqs);
+    }
 }
 
 const clap_plugin_params paramsExt = {
