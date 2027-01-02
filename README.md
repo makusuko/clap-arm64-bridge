@@ -45,6 +45,15 @@ so the kernel keys the shared futexes on the file page and a wake on one side
 reaches the other, across the emulation boundary. The front-end picks the
 arch from the plug-in's ELF header (config key `arch` overrides).
 
+A native VST2 front-end also exists (`src/host/vst2_entry.cpp`, built as
+`build/x86_64/cab-vst2.so`): a VST2 plug-in that hosts one VST2 guest, so
+VST2-only DAWs (Ableton Live) can load bridged plug-ins without a CLAP
+host. It fills its effect struct from install-time metadata and starts the
+guest lazily on the first opcode that needs live state -- a DAW plug-in
+scan launches no emulator (mains-off and program selection before start
+only record). cab-manager does not install this wrapper yet; VST2 payloads
+still get CLAP front-ends.
+
 The command protocol is at v3 (magic `CAB3`): fixed-width fields only,
 layout-diffed across x86_64/aarch64/armv7/MinGW. v3 added the commands and
 fields the native VST2 wrapper needs (static identity queries, bank/program

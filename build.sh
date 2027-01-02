@@ -82,6 +82,10 @@ build_local() {
         -o build/x86_64/test_host_clap tests/test_host_clap.cpp src/host/bridge_instance.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -fPIC -shared -fvisibility=hidden -Iinclude -Isrc/host -Ivendor/clap/include \
         -o build/x86_64/clap-arm64-bridge.clap src/host/clap_entry.cpp src/host/bridge_core.cpp src/host/bridge_instance.cpp -ldl -lpthread
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -fPIC -shared -fvisibility=hidden -Iinclude -Isrc/host \
+        -o build/x86_64/cab-vst2.so src/host/vst2_entry.cpp src/host/bridge_core.cpp src/host/bridge_instance.cpp -ldl -lpthread
+    "$CXX" -O2 -Wall -Wextra -std=c++17 -Iinclude -Isrc/host \
+        -o build/x86_64/vst2_host_test tests/vst2_host_test.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
         -o build/x86_64/clap_host_test tests/clap_host_test.cpp -ldl
     "$CXX" -O2 -Wall -Wextra -std=c++17 -Ivendor/clap/include \
@@ -175,6 +179,34 @@ run_tests() {
     ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap
     echo "== CLAP front-end test (plug-in automation -> out_events) =="
     CAB_TEST_AUTOMATE=1 ./build/x86_64/clap_host_test ./build/x86_64/clap-arm64-bridge.clap
+    echo "== VST2 wrapper test =="
+    local vtmp
+    vtmp=$(mktemp -d)
+    cp build/x86_64/cab-vst2.so "$vtmp/CAB-Test-Gain.so"
+    cat > "$vtmp/CAB-Test-Gain.so.conf" <<EOF
+plugin = $PWD/build/aarch64/test_gain.so
+bridge = $PWD/build/aarch64/bridge_aarch64
+sysroot = $SYSROOT
+uid = 43414247
+name = CAB Test Gain
+vendor = clap-arm64-bridge
+product = Test Gain
+effect_name = CAB Test Gain
+vendor_version = 1234
+effect_version = 42
+vst_version = 2400
+category = 1
+flags = 10
+ins = 2
+outs = 2
+params = 1
+programs = 1
+delay = 0
+param_defaults = 0000803f
+meta_version = 1
+EOF
+    ./build/x86_64/vst2_host_test "$vtmp/CAB-Test-Gain.so"
+    rm -rf "$vtmp"
     echo "== state transfer round trip =="
     ./build/x86_64/state_tool ./build/x86_64/clap-arm64-bridge.clap roundtrip
     echo "== write confinement (Landlock sandbox) =="

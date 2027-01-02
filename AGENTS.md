@@ -202,6 +202,30 @@ shared memory between them. See README.md for the architecture.
   project format resolves by description. The id, display name and file
   names stay 1:1 on purpose: .flp and .dawproject imports resolve
   plug-ins by name (README).
+- **VST2 front-end** (`src/host/vst2_entry.cpp`, built as
+  `build/x86_64/cab-vst2.so`, tested by `tests/vst2_host_test.cpp` in
+  `./build.sh test`): a native VST2 plug-in (VSTPluginMain) hosting one
+  VST2 guest. VSTPluginMain fills the AEffect from the install-time
+  metadata config (`<wrapper>.so.conf`: meta_version, uid, vendor,
+  product, effect_name, versions, category, flags, ins/outs/params/
+  programs, delay, param_defaults, cando.<string>) and starts no guest
+  (lazy); the guest starts on the first opcode that needs live state --
+  mains-off and program selection before start only record and replay
+  at start (Ardour suspends, JUCE selects program 0 while scanning) --
+  and processReplacing before start outputs silence instead of
+  starting. Without
+  complete metadata the start is eager at load with a warning. canDo is
+  a fixed table (cabBridged=1, receive* from config normalized to 1/0,
+  everything else 0); setParameter queues lock-free and flushes before
+  PROCESS and synchronous commands; getParameter is served from a cache
+  prefilled from param_defaults. Flags: HAS_EDITOR and
+  CAN_DOUBLE_REPLACING cleared, CAN_REPLACING forced, PROGRAM_CHUNKS and
+  IS_SYNTH pass through; processDoubleReplacing NULL, processAccumulating
+  a replace-plus-add shim. The product string carries the "[arm64] "
+  ("[arm32] " armv7) marker; the effect name is never empty (effect_name
+  -> name -> file basename). uniqueId mismatch at start fails and stays
+  failed; count/string mismatches warn. cab-manager does not install
+  this wrapper yet (VST2 payloads still get CLAP front-ends).
 - `tools/cab_manager.py` also installs CLAP payloads: catalog versions
   with `assets.clap` (zip holding an aarch64 .clap) + `clap_id` (release
   manifest `clap_id`/`clap` fields or catalog version key; validated: no

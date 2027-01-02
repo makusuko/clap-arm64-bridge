@@ -62,15 +62,22 @@ enum {
     VST2_OP_SET_PROGRAM_NAME = 4, VST2_OP_GET_PROGRAM_NAME = 5,
     VST2_OP_GET_PARAM_LABEL = 6, VST2_OP_GET_PARAM_DISPLAY = 7, VST2_OP_GET_PARAM_NAME = 8,
     VST2_OP_SET_SAMPLE_RATE = 10, VST2_OP_SET_BLOCK_SIZE = 11, VST2_OP_MAINS_CHANGED = 12,
+    VST2_OP_EDIT_GET_RECT = 13, VST2_OP_EDIT_OPEN = 14, VST2_OP_EDIT_CLOSE = 15,
+    VST2_OP_EDIT_IDLE = 19,
     VST2_OP_GET_CHUNK = 23, VST2_OP_SET_CHUNK = 24, VST2_OP_PROCESS_EVENTS = 25,
-    VST2_OP_STRING_TO_PARAMETER = 27,
+    VST2_OP_CAN_BE_AUTOMATED = 26, VST2_OP_STRING_TO_PARAMETER = 27,
     VST2_OP_GET_PROGRAM_NAME_INDEXED = 29,
+    VST2_OP_GET_INPUT_PROPERTIES = 33, VST2_OP_GET_OUTPUT_PROPERTIES = 34,
     VST2_OP_GET_PLUG_CATEGORY = 35, /* INFO_INT selector 1; value cross-checked
                                       * against vst-rs (GetCategory) and vst2-sys
                                       * (GET_PLUG_CATEGORY), both permissive */
+    VST2_OP_SET_BLOCK_SIZE_AND_SAMPLE_RATE = 43, /* deprecated; recorded like 10/11 */
+    VST2_OP_SET_BYPASS = 44,
     VST2_OP_GET_EFFECT_NAME = 45, VST2_OP_GET_VENDOR_STRING = 47, VST2_OP_GET_PRODUCT_STRING = 48,
     VST2_OP_GET_VENDOR_VERSION = 49, VST2_OP_VENDOR_SPECIFIC = 50, VST2_OP_CAN_DO = 51,
-    VST2_OP_GET_TAIL_SIZE = 52, VST2_OP_GET_VST_VERSION = 58,
+    VST2_OP_GET_TAIL_SIZE = 52, VST2_OP_GET_PARAMETER_PROPERTIES = 56,
+    VST2_OP_GET_VST_VERSION = 58,
+    VST2_OP_BEGIN_SET_PROGRAM = 67, VST2_OP_END_SET_PROGRAM = 68,
     VST2_OP_START_PROCESS = 71, VST2_OP_STOP_PROCESS = 72,
 };
 
@@ -119,6 +126,24 @@ enum {
 };
 
 #define VST2_HOST_VERSION_2_4 2400
+
+/* VstPinProperties for effGetInputProperties/effGetOutputProperties
+ * (ops 33/34); public documented layout. */
+enum {
+    VST2_PIN_IS_ACTIVE = 1 << 0,
+    VST2_PIN_IS_STEREO = 1 << 1,
+    VST2_PIN_USE_SPEAKER = 1 << 2,
+};
+
+typedef struct {
+    char label[64];
+    int32_t flags;
+    int32_t arrangementType;
+    char shortLabel[8];
+    char future[48];
+} VstPinProperties;
+
+typedef char vst2_pin_properties_size_check[(sizeof(VstPinProperties) == 128) ? 1 : -1];
 
 #ifdef __cplusplus
 }
