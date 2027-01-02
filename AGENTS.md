@@ -45,7 +45,9 @@ shared memory between them. See README.md for the architecture.
   catalog defaults plus local fixture catalogs under
   `tests/fixtures/*/catalog.json` (currently `melodee-modules`, a real
   aarch64 CLAP plug-in whose release ships no `.mmod` synths; the
-  fixture's `payload-extra/` tree is staged beside the installed payload,
+  fixture's `payload-extra/` tree is merged into the release zip next to
+  the payload file before install (so the install-time `--describe` run
+  sees the complete payload),
   and `tests/clap_host_test.cpp` derives the expected descriptor id from
   the wrapper's config file). `./build.sh validate` runs clap-validator
   when available. CI (`.github/workflows/ci.yml`) runs build + test + real

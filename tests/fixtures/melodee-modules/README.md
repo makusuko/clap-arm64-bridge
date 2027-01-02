@@ -10,7 +10,8 @@ plug-in at all.
 - `catalog.json` -- local cab-manager catalog: the v0.2.0 release zip
   (sha256-pinned) with its real CLAP id `studio.ellic.melodee-modules`.
 - `payload-extra/Modules/drone.mmod` -- a Melodee synth module (ABI 3)
-  staged beside the installed payload by `tests/real-plugins.sh`. The
+  merged into the release zip next to the payload file by
+  `tests/real-plugins.sh` before install. The
   plug-in scans the `Modules` folder next to its `.clap` for `.mmod`
   files; the release zip ships none, so without this fixture its factory
   reports 0 plug-ins.

@@ -11,9 +11,10 @@
 # Two sources: the Open MPC catalog (VST2 payloads) and local fixture
 # catalogs under tests/fixtures/*/catalog.json (CLAP payloads the Open MPC
 # catalog does not carry, e.g. melodee-modules). A fixture directory may
-# also hold payload-extra/, staged beside the installed payload (the
-# melodee-modules plug-in scans a Modules folder there for .mmod synths;
-# its release zip ships none).
+# also hold payload-extra/, merged into the release zip next to the payload
+# file before install (the melodee-modules plug-in scans a Modules folder
+# there for .mmod synths; its release zip ships none), so the install-time
+# --describe run sees the complete payload.
 #
 # Usage: tests/real-plugins.sh [plugin-id ...]
 # Env:   CAB_REAL_PLUGINS  space-separated ids (default: "poli-shhhhh sinwarp"
@@ -53,9 +54,10 @@ for pid in "${PLUGINS[@]}"; do
     "$MANAGER" --root "$ROOT" install "$pid"
 done
 
-# Local fixture catalogs (CLAP payloads): install, then stage payload-extra
-# beside the payload each config file names. Convention: one plug-in per
-# fixture directory, its catalog id equal to the directory name.
+# Local fixture catalogs (CLAP payloads). Convention: one plug-in per
+# fixture directory, its catalog id equal to the directory name. A fixture
+# with payload-extra/ installs from a rewritten catalog whose zip merges
+# those files next to the payload file.
 for dir in tests/fixtures/*/; do
     [ -f "$dir/catalog.json" ] || continue
     fx=$(basename "$dir")
@@ -69,18 +71,56 @@ except Exception as e:
 EOF
 ) || exit 1
     [ "$ids" = "$fx" ] || { echo "FAIL: fixture dir $fx but catalog ids: $ids" >&2; exit 1; }
-    echo "== install $fx (local catalog: $dir) =="
-    "$MANAGER" --root "$ROOT" --catalog "file://$PWD/$dir/catalog.json" install "$fx"
-done
-for conf in "$ROOT"/.clap/*.clap.conf; do
-    [ -e "$conf" ] || continue
-    pid=$(sed -n 's/^id = //p' "$conf" | head -1 | tr -d '\r')
-    extra="tests/fixtures/$pid/payload-extra"
-    [ -d "$extra" ] || continue
-    payload=$(sed -n 's/^plugin = //p' "$conf" | head -1 | tr -d '\r')
-    [ -n "$payload" ] || { echo "FAIL: $conf names no payload" >&2; exit 1; }
-    echo "== stage payload extras for $pid =="
-    (cd "$extra" && tar cf - .) | (cd "$(dirname "$payload")" && tar xf -)
+    catalog="$PWD/$dir/catalog.json"
+    if [ -d "$dir/payload-extra" ]; then
+        work=$(mktemp -d)
+        python3 - "$dir/catalog.json" "$dir/payload-extra" "$work" <<'EOF' || exit 1
+import hashlib, json, os, sys, zipfile, urllib.request
+cat_path, extra, work = sys.argv[1], sys.argv[2], sys.argv[3]
+cat = json.load(open(cat_path))
+
+def fetch(url):
+    path = os.path.join(work, "dl-" + hashlib.sha256(url.encode()).hexdigest()[:12] + ".zip")
+    if not os.path.exists(path):
+        urllib.request.urlretrieve(url, path)
+    return path
+
+for p in cat["plugins"]:
+    for v in p["versions"]:
+        for key, asset in v.get("assets", {}).items():
+            src = fetch(asset["url"])
+            data = open(src, "rb").read()
+            if hashlib.sha256(data).hexdigest() != asset.get("sha256"):
+                sys.exit(f"source zip sha256 mismatch: {asset['url']}")
+            merged = os.path.join(work, p["id"] + "-" + key + ".zip")
+            with zipfile.ZipFile(src) as zin:
+                names = zin.namelist()
+                payloads = [n for n in names if n.endswith((".clap", ".so"))]
+                prefix = os.path.dirname(payloads[0]) if payloads else ""
+                with zipfile.ZipFile(merged, "w") as zout:
+                    for item in zin.infolist():
+                        zout.writestr(item, zin.read(item.filename))
+                    for root, _, files in os.walk(extra):
+                        for f in files:
+                            full = os.path.join(root, f)
+                            arc = os.path.relpath(full, extra)
+                            if prefix:
+                                arc = prefix + "/" + arc
+                            zout.write(full, arc)
+            data = open(merged, "rb").read()
+            asset["url"] = "file://" + merged
+            asset["sha256"] = hashlib.sha256(data).hexdigest()
+            asset["size"] = len(data)
+json.dump(cat, open(os.path.join(work, "catalog.json"), "w"))
+EOF
+        catalog="$work/catalog.json"
+        echo "== install $fx (payload extras merged into the release zip) =="
+        "$MANAGER" --root "$ROOT" --catalog "file://$catalog" install "$fx"
+        rm -rf "$work"
+    else
+        echo "== install $fx (local catalog: $dir) =="
+        "$MANAGER" --root "$ROOT" --catalog "file://$catalog" install "$fx"
+    fi
 done
 
 # Config files must rule: no CAB_* overrides leaking from the environment.

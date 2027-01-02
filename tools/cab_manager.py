@@ -682,72 +682,180 @@ def _describe_unescape(value):
         return raw.decode("cp1252", "replace")
 
 
+def _parse_describe_output(out, payload_fmt):
+    """Parse --describe stdout. Returns (status, reason, fmt, records):
+    status "ok" with the parsed records, or "error" with the stated
+    reason. fmt is the guest-reported format ("vst2"/"clap", "" for
+    legacy marker-less output); records are key dicts, "feature" maps
+    to a list (the key may repeat).
+
+    Marker-framed output (current runtimes): --cab-describe-begin v1,
+    a format: line, records separated by --cab-describe-record lines,
+    --cab-describe-end; values are \\xHH-escaped (unescaped here) and
+    duplicate keys per record are rejected. Marker-less output (older
+    runtimes) is raw and accepted for CLAP description extraction
+    only: VST2 installs need the metadata keys, so a VST2 payload
+    with marker-less output is a "runtime too old" error."""
+    lines = out.splitlines()
+    if "--cab-describe-begin v1" not in lines:
+        if payload_fmt == "vst2":
+            return ("error",
+                    "runtime too old (marker-less --describe output); "
+                    "run: cab-manager runtime", "", [])
+        records = []
+        cur = None
+        for line in lines:
+            if line.startswith("id:"):
+                cur = {"id": line[len("id:"):].strip()}
+                records.append(cur)
+            elif line.startswith("description:"):
+                if cur is None:
+                    cur = {}
+                    records.append(cur)
+                cur["description"] = line[len("description:"):].strip()
+        return ("ok", "", "", records)
+    try:
+        begin = lines.index("--cab-describe-begin v1")
+        end = lines.index("--cab-describe-end")
+    except ValueError:
+        return ("error", "unterminated --describe record framing", "", [])
+    if end < begin:
+        return ("error", "misordered --describe markers", "", [])
+    body = lines[begin + 1:end]
+    if not body or not body[0].startswith("format: "):
+        return ("error", "missing format: line in --describe output", "", [])
+    fmt = body[0][len("format: "):].strip()
+    if not fmt:
+        return ("error", "empty format: line in --describe output", "", [])
+    if payload_fmt and fmt != payload_fmt:
+        return ("error",
+                f"describe format {fmt} but the payload exports "
+                f"{payload_fmt} entry symbols", "", [])
+    records = []
+    cur = {}
+    for line in body[1:]:
+        if line == "--cab-describe-record":
+            records.append(cur)
+            cur = {}
+            continue
+        key, sep, value = line.partition(": ")
+        if not sep:
+            return ("error", f"malformed --describe line: {line[:40]!r}", "", [])
+        value = _describe_unescape(value)
+        if key == "feature":
+            cur.setdefault("feature", []).append(value)
+        elif key in cur:
+            return ("error", f"duplicate key {key!r} in a --describe record", "", [])
+        else:
+            cur[key] = value
+    records.append(cur)
+    return ("ok", "", fmt, records)
+
+
+def _validate_vst2_metadata(rec):
+    """Install-time rejection of VST2 metadata the bridge cannot host;
+    returns the stated reason, or "" when the record is acceptable.
+    The front-end refuses these plug-ins at load anyway; failing the
+    install here states the reason up front."""
+    uid = rec.get("uid", "")
+    try:
+        if int(uid, 16) == 0:
+            return "uid 00000000 is not a valid VST2 uniqueId"
+    except ValueError:
+        return f"uid {uid!r} is not hexadecimal"
+
+    def count(key):
+        try:
+            return int(rec.get(key, ""))
+        except ValueError:
+            return 0
+    ins, outs = count("ins"), count("outs")
+    if ins > 8 or outs > 8:
+        return (f"channel count {ins}/{outs} exceeds the 8-channel "
+                "bridge limit")
+    if count("params") < 0:
+        return "negative parameter count"
+    if count("programs") < 0:
+        return "negative program count"
+    return ""
+
+
 def describe_payload(paths, payload):
-    """The payload's own descriptions, via the matching bridge --describe
-    under qemu-user (bridge_aarch64/qemu-aarch64 for aarch64 payloads,
-    bridge_armv7/qemu-arm for armv7): a list of (id, raw description)
-    pairs, one per descriptor the guest prints (VST2 prints one record
-    with an empty id); invalid values are kept raw so the caller can
-    tell 'empty' from "another plug-in's". Linux only ([] on
-    Windows/macOS, when qemu-user or the runtime is missing, the run
-    fails, or CAB_DESCRIBE opts out; the skip reason is reported with
-    info()). NOTE the trust change: install executes the payload
-    briefly (dlopen constructors, entry point) as the user, like
-    loading it in a DAW; opt out with CAB_DESCRIBE=0. The run is
-    hardened: stdin closed, minimal environment, cwd the payload's
-    folder, own session (killed as a group on timeout), utf-8 decoding
-    with replacement. Python 3.6 compatible (no capture_output/text
+    """Run the payload's own --describe under qemu-user (Linux only)
+    and parse it. Returns a dict: status "ok" (records parsed),
+    "skip" (not run: Windows/macOS, CAB_DESCRIBE opt-out or root,
+    qemu-user/runtime missing, qemu not executable; reason stated) or
+    "error" (the guest ran and failed: crash, non-zero exit, timeout,
+    malformed output; reason stated). "format" is the guest-reported
+    format, "records" the parsed key dicts. NOTE the trust change:
+    install executes the payload briefly (dlopen constructors, entry
+    point) as the user, like loading it in a DAW; opt out with
+    CAB_DESCRIBE=0. The run is hardened: stdin closed, minimal
+    environment, cwd the payload's folder, own session (killed as a
+    group on timeout; CAB_DESCRIBE_TIMEOUT overrides the 60 s limit),
+    utf-8 decoding with replacement, stderr captured and truncated to
+    its last 2048 chars. Python 3.6 compatible (no capture_output/text
     kwargs)."""
+    result = {"status": "skip", "reason": "", "format": "", "records": []}
     if paths.is_windows or paths.is_mac:
-        return []
+        result["reason"] = "Windows/macOS: no qemu-user"
+        return result
     if _describe_opt_out():
-        info("describe: skipped (CAB_DESCRIBE opt-out or root)")
-        return []
+        result["reason"] = "CAB_DESCRIBE opt-out or root"
+        return result
     arch = elf_arch(payload) or "aarch64"
     qemu = shutil.which("qemu-arm" if arch == "armv7" else "qemu-aarch64")
     bridge = paths.runtime_dir / ("bridge_armv7" if arch == "armv7" else "bridge_aarch64")
     sysroot = paths.runtime_dir / ("sysroot-armhf" if arch == "armv7" else "sysroot")
     if not qemu or not bridge.exists() or not sysroot.exists():
-        info(f"describe: skipped (qemu-user for {arch} or runtime missing)")
-        return []
+        result["reason"] = f"qemu-user for {arch} or runtime missing"
+        return result
     env = {"PATH": os.environ.get("PATH", "")}
+    try:
+        timeout = float(os.environ.get("CAB_DESCRIBE_TIMEOUT", "60"))
+    except ValueError:
+        timeout = 60.0
     try:
         proc = subprocess.Popen(
             [qemu, "-L", str(sysroot), str(bridge), "--describe", str(payload)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, cwd=str(payload.parent), env=env,
+            stderr=subprocess.PIPE, cwd=str(payload.parent), env=env,
             universal_newlines=True, encoding="utf-8", errors="replace",
             start_new_session=True)
     except OSError as e:
-        info(f"describe: cannot run qemu-user: {e}")
-        return []
+        result["reason"] = f"cannot run qemu-user: {e}"
+        return result
     try:
-        out, _ = proc.communicate(timeout=60)
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, 9)
         except OSError:
             pass
         proc.communicate()
-        info("describe: timed out after 60 s")
-        return []
+        result["status"] = "error"
+        result["reason"] = f"guest timed out after {timeout:g} s"
+        return result
+    err = err[-2048:]
+    if proc.returncode < 0:
+        result["status"] = "error"
+        result["reason"] = f"guest crashed (signal {-proc.returncode})"
+        return result
     if proc.returncode != 0:
-        info(f"describe: guest exited with status {proc.returncode}")
-        return []
-    # Marker-framed output (current runtimes) is \xHH-escaped; older
-    # runtimes print raw lines and are parsed as-is.
-    marked = "--cab-describe-begin" in out
-    records = []
-    cur_id = ""
-    for line in out.splitlines():
-        if line.startswith("id:"):
-            cur_id = line[len("id:"):].strip()
-            if marked:
-                cur_id = _describe_unescape(cur_id)
-        elif line.startswith("description:"):
-            raw = line[len("description:"):].strip()
-            records.append((cur_id, _describe_unescape(raw) if marked else raw))
-    return records
+        # The guest's own diagnostic: its last stderr line.
+        lines = err.strip().splitlines()
+        tail = lines[-1][:200] if lines else ""
+        result["status"] = "error"
+        result["reason"] = (f"guest exited with status {proc.returncode}"
+                            + (f": {tail}" if tail else ""))
+        return result
+    status, reason, fmt, records = _parse_describe_output(
+        out, payload_format(payload))
+    result["status"] = status
+    result["reason"] = reason
+    result["format"] = fmt
+    result["records"] = records
+    return result
 
 
 # ---------------------------------------------------------------- runtime
@@ -1470,22 +1578,40 @@ def install_one(paths, catalog, plugin_id, args, reg, selected, want_version=Non
             # Ensure the runtime carries this arch's bridge before the
             # describe run (cmd_install/cmd_update ensured aarch64 already).
             ensure_runtime(paths, arch)
-            records = describe_payload(paths, payload)
+            desc = describe_payload(paths, payload)
+            if desc["status"] == "skip":
+                info(f"describe: skipped ({desc['reason']})")
+            elif desc["status"] == "error":
+                if clap:
+                    # CLAP installs keep going without a description (the
+                    # id comes from the manifest, not from describe).
+                    info(f"describe: {desc['reason']} (install continues)")
+                else:
+                    # VST2 installs are validated against the describe
+                    # metadata; without it the wrapper would hit the same
+                    # failure at load. Fail with the guest's stated reason.
+                    fail(f"{pid}: describe: {desc['reason']}")
+            records = desc["records"]
+            if desc["status"] == "ok" and desc["format"] == "vst2" and records:
+                reason = _validate_vst2_metadata(records[0])
+                if reason:
+                    fail(f"{pid}: describe: {reason}")
             description = ""
             if records:
-                ids = [i for i, _ in records]
+                ids = [r.get("id", "") for r in records]
                 if clap_id and clap_id in ids:
                     # A matching descriptor exists: use only its record,
                     # validated; an invalid one means no description, never
                     # another plug-in's.
-                    raw = [v for i, v in records if i == clap_id][0]
+                    raw = next(r.get("description", "") for r in records
+                               if r.get("id", "") == clap_id)
                     description = raw if _valid_description(raw) else ""
                 elif not clap_id or clap_id not in ids:
-                    # No id match (VST2's empty id, or a catalog clap_id the
-                    # guest does not print): first valid record; the bridge
-                    # hosts the bundle's first descriptor anyway.
-                    description = next((v for _, v in records
-                                        if _valid_description(v)), "")
+                    # No id match (VST2 prints no id, or a catalog clap_id
+                    # the guest does not print): first valid record; the
+                    # bridge hosts the bundle's first descriptor anyway.
+                    description = next((r.get("description", "") for r in records
+                                        if _valid_description(r.get("description", ""))), "")
             if (description
                     and description.casefold() == (plugin.get("name") or "").casefold()):
                 # The product string often just repeats the name; the kind

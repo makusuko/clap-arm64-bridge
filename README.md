@@ -326,8 +326,9 @@ with qemu-user.
   real payload), override with `CAB_REAL_PLUGINS` or arguments), plus
   any local fixture catalogs
   under `tests/fixtures/*/catalog.json` (currently `melodee-modules`, a
-  real aarch64 CLAP plug-in; a fixture's `payload-extra/` tree is staged
-  beside the installed payload, e.g. its `.mmod` synth modules). Then
+  real aarch64 CLAP plug-in; a fixture's `payload-extra/` tree is merged
+  into the release zip next to the payload file before install, e.g. its
+  `.mmod` synth modules). Then
   runs against each installed front-end: the CLAP host smoke test,
   parameter enumeration, a state save/load round trip, and a chunk
   byte-reproducibility check (`state_tool repro`: save+save and
